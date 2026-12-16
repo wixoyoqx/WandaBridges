@@ -1,0 +1,18 @@
+{
+  "name": "wanda-feishu",
+  "version": "1.0.0",
+  "description": "Feishu (Lark) WebSocket bot bridge built on Wanda core runtime",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node ./src/index.js",
+    "test": "node --test ./test/*.test.js"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.78.0",
+    "qrcode": "^1.5.4"
+  }
+}

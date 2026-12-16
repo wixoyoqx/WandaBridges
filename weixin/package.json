@@ -1,0 +1,18 @@
+{
+  "name": "wanda-weixin",
+  "version": "1.0.0",
+  "description": "WeChat (Weixin) iLink Bot long-polling bridge built on Wanda core runtime",
+  "private": true,
+  "type": "module",
+  "ilink_appid": "bot",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node ./src/index.js",
+    "test": "node --test ./test/*.test.js"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4"
+  }
+}

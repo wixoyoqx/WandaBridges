@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Runtime secrets & local state (NEVER commit!)
+.env
+.env.*
+!.env.example
+state/
+*.lock
+*.log
+
+# Private keys & certificates
+*.pem
+*.key
+id_ed25519*
+id_rsa*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
