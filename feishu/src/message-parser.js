@@ -162,3 +162,204 @@ export function parseFeishuMessageEvent(data) {
     files,
   };
 }
+
+const QUOTED_TEXT_MAX_CHARS = 1500;
+const CARD_DOWNGRADE_PLACEHOLDER = "请升级至最新版本客户端，以查看内容";
+const CARD_MARKDOWN_IMAGE_RE = /!\[[^\]]*\]\((img_[a-zA-Z0-9_-]+)\)/g;
+
+function truncateText(text, maxChars) {
+  if (!text) return undefined;
+  return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
+}
+
+function collectMarkdownImageKeys(text, imageKeys) {
+  if (typeof text !== "string" || !text) return;
+  CARD_MARKDOWN_IMAGE_RE.lastIndex = 0;
+  let match;
+  while ((match = CARD_MARKDOWN_IMAGE_RE.exec(text)) !== null) {
+    if (match[1]) imageKeys.add(match[1]);
+  }
+}
+
+/**
+ * Extract readable text and embedded image_keys from a Feishu interactive card JSON payload.
+ */
+export function extractInteractiveCardContent(parsed) {
+  if (!parsed || typeof parsed !== "object") {
+    return { text: undefined, imageKeys: [] };
+  }
+
+  const lines = [];
+  const imageKeys = new Set();
+
+  if (typeof parsed.title === "string" && parsed.title.trim()) {
+    lines.push(parsed.title.trim());
+  }
+
+  function walk(node, depth) {
+    if (!node || typeof node !== "object" || depth > 20) return;
+
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        walk(child, depth + 1);
+      }
+      return;
+    }
+
+    if (typeof node.image_key === "string" && node.image_key.trim()) {
+      imageKeys.add(node.image_key.trim());
+    }
+    if (typeof node.img_key === "string" && node.img_key.trim()) {
+      imageKeys.add(node.img_key.trim());
+    }
+    if (typeof node.markdown === "string") {
+      collectMarkdownImageKeys(node.markdown, imageKeys);
+    }
+    if (typeof node.lark_md === "string") {
+      collectMarkdownImageKeys(node.lark_md, imageKeys);
+    }
+
+    if (node.tag === "text" && typeof node.text === "string") {
+      const t = node.text.trim();
+      if (t) lines.push(t);
+    } else if (node.tag === "a" && typeof node.text === "string") {
+      const t = node.text.trim();
+      if (t) {
+        lines.push(node.href ? `[${t}](${node.href})` : t);
+      }
+    } else if (
+      (node.tag === "plain_text" || node.tag === "lark_md" || node.tag === "markdown")
+      && typeof node.content === "string"
+    ) {
+      if (node.tag !== "plain_text") {
+        collectMarkdownImageKeys(node.content, imageKeys);
+      }
+      const t = node.content.trim();
+      if (t) lines.push(t);
+    }
+
+    for (const [key, value] of Object.entries(node)) {
+      if (value && typeof value === "object") {
+        walk(value, depth + 1);
+      } else if (key === "title" && depth > 0 && typeof value === "string" && value.trim()) {
+        // Already handled plain string titles at root; skip non-root scalar strings unless tagged
+      }
+    }
+  }
+
+  walk(parsed, 0);
+
+  const filteredLines = imageKeys.size > 0
+    ? lines.filter((line) => line !== CARD_DOWNGRADE_PLACEHOLDER)
+    : lines;
+
+  const joined = filteredLines.join("\n").trim();
+  if (!joined && imageKeys.size === 0) {
+    return {
+      text: truncateText(JSON.stringify(parsed), 400),
+      imageKeys: [],
+    };
+  }
+
+  return {
+    text: truncateText(joined, QUOTED_TEXT_MAX_CHARS),
+    imageKeys: [...imageKeys],
+  };
+}
+
+/**
+ * Parse a single Feishu message item returned by `im.v1.message.get`.
+ */
+export function parseQuotedMessageItem(item, fallbackMessageId) {
+  const empty = { text: undefined, images: [] };
+  if (!item?.body?.content) return empty;
+
+  let parsed;
+  try {
+    parsed = typeof item.body.content === "string" ? JSON.parse(item.body.content) : item.body.content;
+  } catch {
+    return empty;
+  }
+  if (!parsed || typeof parsed !== "object") return empty;
+
+  const targetMessageId = item.message_id || fallbackMessageId || "";
+
+  switch (item.msg_type) {
+    case "text":
+      return {
+        text: typeof parsed.text === "string" ? truncateText(parsed.text.trim(), QUOTED_TEXT_MAX_CHARS) : undefined,
+        images: [],
+      };
+    case "image":
+      return {
+        text: undefined,
+        images: typeof parsed.image_key === "string" && parsed.image_key
+          ? [{ messageId: targetMessageId, imageKey: parsed.image_key, msgType: "image" }]
+          : [],
+      };
+    case "post": {
+      const post = parsePostContent(parsed);
+      return {
+        text: post.text ? truncateText(post.text, QUOTED_TEXT_MAX_CHARS) : undefined,
+        images: post.imageKeys.map((imageKey) => ({
+          messageId: targetMessageId,
+          imageKey,
+          msgType: "post",
+        })),
+      };
+    }
+    case "interactive": {
+      const card = extractInteractiveCardContent(parsed);
+      return {
+        text: card.text,
+        images: card.imageKeys.map((imageKey) => ({
+          messageId: targetMessageId,
+          imageKey,
+          msgType: "interactive",
+        })),
+      };
+    }
+    default:
+      return empty;
+  }
+}
+
+/**
+ * Parse items returned by `im.v1.message.get` for a quoted/replied-to message.
+ */
+export function parseQuotedMessageItems(items, parentId, maxImages = 5) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { text: undefined, images: [], truncatedImages: 0 };
+  }
+
+  const isMergeForward = items.length > 1 && items[0]?.msg_type === "merge_forward";
+  const targetItems = isMergeForward ? items.slice(1) : items.slice(0, 1);
+
+  const textParts = [];
+  const seenImageKeys = new Set();
+  const images = [];
+  let truncatedImages = 0;
+
+  for (const item of targetItems) {
+    const parsedItem = parseQuotedMessageItem(item, parentId);
+    if (parsedItem.text) {
+      textParts.push(parsedItem.text);
+    }
+    for (const img of parsedItem.images) {
+      if (!img.imageKey || seenImageKeys.has(img.imageKey)) continue;
+      seenImageKeys.add(img.imageKey);
+      if (images.length < maxImages) {
+        images.push({ ...img, fromMergeForward: isMergeForward });
+      } else {
+        truncatedImages += 1;
+      }
+    }
+  }
+
+  const combinedText = truncateText(textParts.join("\n").trim(), QUOTED_TEXT_MAX_CHARS);
+  return {
+    text: combinedText,
+    images,
+    truncatedImages,
+  };
+}

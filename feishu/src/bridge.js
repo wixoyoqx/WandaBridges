@@ -18,7 +18,56 @@ import {
   splitMarkdown,
 } from "./cards.js";
 import { createCommandHandler } from "./commands.js";
+import { FEISHU_MAX_IMAGE_BYTES } from "./feishu-api.js";
 import { EventDeduplicator, parseFeishuMessageEvent } from "./message-parser.js";
+
+function isFeishuCardResourceRestrictedError(error) {
+  if (!error) return false;
+  if (error.code === 234043 || error?.response?.data?.code === 234043) {
+    return true;
+  }
+  if (/234043/.test(error instanceof Error ? error.message : String(error))) {
+    return true;
+  }
+  if (error?.response?.data !== undefined) {
+    try {
+      return /234043/.test(JSON.stringify(error.response.data));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+async function downloadQuotedImage(api, qImg, maxBytes) {
+  const preferImageKey = Boolean(qImg.msgType === "interactive" || qImg.fromMergeForward);
+  if (preferImageKey) {
+    if (typeof api.downloadImageByKey === "function") {
+      try {
+        return await api.downloadImageByKey(qImg.imageKey, maxBytes);
+      } catch (primaryError) {
+        if (typeof api.downloadMessageResource === "function") {
+          return await api.downloadMessageResource(qImg.messageId, qImg.imageKey, "image", maxBytes);
+        }
+        throw primaryError;
+      }
+    }
+    return api.downloadMessageResource(qImg.messageId, qImg.imageKey, "image", maxBytes);
+  }
+
+  try {
+    return await api.downloadMessageResource(qImg.messageId, qImg.imageKey, "image", maxBytes);
+  } catch (primaryError) {
+    if (typeof api.downloadImageByKey === "function") {
+      try {
+        return await api.downloadImageByKey(qImg.imageKey, maxBytes);
+      } catch {
+        throw primaryError;
+      }
+    }
+    throw primaryError;
+  }
+}
 
 export const FEISHU_CHANNEL_INSTRUCTIONS = {
   label: "Feishu",
@@ -462,10 +511,20 @@ export function createFeishuBridge(deps) {
 
     // 4. Fetch quoted parent message context if replying
     let promptText = text;
+    let quotedText;
+    let quotedImages = [];
+    let quotedImagesTruncated = 0;
     if (parentId) {
-      const snippet = await api.getMessageSnippet(parentId);
-      if (snippet) {
-        promptText = `[引用消息]\n${snippet}\n\n${promptText || ""}`.trim();
+      if (typeof api.getMessageContext === "function") {
+        const ctx = await api.getMessageContext(parentId);
+        quotedText = ctx?.text;
+        quotedImages = Array.isArray(ctx?.images) ? ctx.images : [];
+        quotedImagesTruncated = Number(ctx?.truncatedImages) || 0;
+      } else if (typeof api.getMessageSnippet === "function") {
+        quotedText = await api.getMessageSnippet(parentId);
+      }
+      if (quotedText) {
+        promptText = `[引用消息]\n${quotedText}\n\n${promptText || ""}`.trim();
       }
     }
 
@@ -473,17 +532,86 @@ export function createFeishuBridge(deps) {
     const downloadedImages = [];
     const downloadedDocuments = [];
     const downloadErrors = [];
+    const seenImageKeys = new Set();
+    let totalImageBytes = 0;
+    const imageBatchLimit = FEISHU_MAX_IMAGE_BYTES;
 
     for (const img of images) {
+      if (!img?.imageKey || seenImageKeys.has(img.imageKey)) continue;
+      const remaining = imageBatchLimit - totalImageBytes;
+      if (remaining <= 0) {
+        downloadErrors.push("已跳过部分图片：本轮图片总大小已达 10 MB 上限。");
+        break;
+      }
+      seenImageKeys.add(img.imageKey);
+      const maxBytes = config.feishu.maxInboundBytes
+        ? Math.min(config.feishu.maxInboundBytes, remaining)
+        : remaining;
       try {
-        const res = await api.downloadMessageResource(messageId, img.imageKey, "image", config.feishu.maxInboundBytes);
+        const res = await api.downloadMessageResource(messageId, img.imageKey, "image", maxBytes);
+        if (res.data.byteLength > remaining) {
+          throw new Error("本轮图片总大小超过 10 MB 上限");
+        }
         downloadedImages.push({
           data: res.data,
           mimeType: res.mimeType || "image/png",
         });
+        totalImageBytes += res.data.byteLength;
       } catch (error) {
         downloadErrors.push(`图片下载失败：${error instanceof Error ? error.message : String(error)}`);
       }
+    }
+
+    let downloadedQuotedImages = 0;
+    let warnedCardRestriction = false;
+    for (const qImg of quotedImages) {
+      if (!qImg?.imageKey || seenImageKeys.has(qImg.imageKey)) continue;
+      const remaining = imageBatchLimit - totalImageBytes;
+      if (remaining <= 0) {
+        downloadErrors.push("已跳过部分引用消息图片：本轮图片总大小已达 10 MB 上限。");
+        break;
+      }
+      const maxBytes = config.feishu.maxInboundBytes
+        ? Math.min(config.feishu.maxInboundBytes, remaining)
+        : remaining;
+      try {
+        const res = await downloadQuotedImage(api, qImg, maxBytes);
+        if (res.data.byteLength > remaining) {
+          throw new Error("本轮图片总大小超过 10 MB 上限");
+        }
+        seenImageKeys.add(qImg.imageKey);
+        downloadedImages.push({
+          data: res.data,
+          mimeType: res.mimeType || "image/png",
+        });
+        totalImageBytes += res.data.byteLength;
+        downloadedQuotedImages += 1;
+      } catch (error) {
+        log("feishu_quoted_image_download_failed", {
+          parentId,
+          targetMessageId: qImg.messageId,
+          imageKey: qImg.imageKey,
+          msgType: qImg.msgType,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        if (qImg.msgType === "interactive" || qImg.fromMergeForward || isFeishuCardResourceRestrictedError(error)) {
+          if (!warnedCardRestriction) {
+            warnedCardRestriction = true;
+            downloadErrors.push("引用卡片/合并转发消息中的图片受飞书开放平台接口限制（错误码 234043）无法直接下载，请将图片单独转发或重新发送。");
+          }
+        } else {
+          downloadErrors.push(`引用图片下载失败：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+
+    if (quotedImagesTruncated > 0) {
+      downloadErrors.push(`引用消息包含过多图片，仅自动下载前 ${quotedImages.length} 张（略过 ${quotedImagesTruncated} 张）。`);
+    }
+
+    if (downloadedQuotedImages > 0 && !quotedText) {
+      const quotedTag = `[引用消息包含 ${downloadedQuotedImages} 张图片]`;
+      promptText = promptText ? `${quotedTag}\n\n${promptText}` : quotedTag;
     }
 
     for (const file of files) {

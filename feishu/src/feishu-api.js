@@ -1,4 +1,5 @@
 import { extname } from "node:path";
+import { parseQuotedMessageItems } from "./message-parser.js";
 import { log } from "./wanda-core.js";
 
 const FEISHU_FILE_TYPE_BY_EXT = {
@@ -29,6 +30,36 @@ function assertOk(res, action) {
     throw new Error(`Feishu ${action} failed (code=${res.code}): ${res.msg || "unknown error"}`);
   }
   return res;
+}
+
+function formatMaxBytesLimit(maxBytes) {
+  if (maxBytes >= 1024 * 1024) {
+    return `${Math.round(maxBytes / 1024 / 1024)} MB`;
+  }
+  return `${Math.max(1, Math.round(maxBytes / 1024))} KB`;
+}
+
+async function readResourceStream(res, maxBytes) {
+  if (!res || typeof res.getReadableStream !== "function") {
+    throw new Error("飞书资源下载未返回可读流");
+  }
+  const stream = res.getReadableStream();
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (maxBytes && total > maxBytes) {
+      stream.destroy();
+      throw new Error(`附件体积超过限制（最大 ${formatMaxBytesLimit(maxBytes)}）`);
+    }
+    chunks.push(buf);
+  }
+  const contentType = res.headers?.["content-type"] || res.headers?.["Content-Type"] || "";
+  return {
+    data: Buffer.concat(chunks),
+    mimeType: String(contentType).split(";")[0].trim(),
+  };
 }
 
 export class FeishuApi {
@@ -161,48 +192,30 @@ export class FeishuApi {
       },
       params: { type },
     });
-    if (!res || typeof res.getReadableStream !== "function") {
-      throw new Error("飞书资源下载未返回可读流");
-    }
-    const stream = res.getReadableStream();
-    const chunks = [];
-    let total = 0;
-    for await (const chunk of stream) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      total += buf.length;
-      if (maxBytes && total > maxBytes) {
-        stream.destroy();
-        throw new Error(`附件体积超过限制（最大 ${Math.round(maxBytes / 1024 / 1024)} MB）`);
-      }
-      chunks.push(buf);
-    }
-    const contentType = res.headers?.["content-type"] || res.headers?.["Content-Type"] || "";
-    return {
-      data: Buffer.concat(chunks),
-      mimeType: String(contentType).split(";")[0].trim(),
-    };
+    return readResourceStream(res, maxBytes);
   }
 
-  async getMessageSnippet(messageId) {
+  async downloadImageByKey(imageKey, maxBytes) {
+    const res = await this.client.im.v1.image.get({
+      path: { image_key: imageKey },
+    });
+    return readResourceStream(res, maxBytes);
+  }
+
+  async getMessageContext(messageId, options = {}) {
     try {
       const res = await this.client.im.v1.message.get({
         path: { message_id: messageId },
       });
-      const item = res?.data?.items?.[0];
-      if (!item?.body?.content) return undefined;
-      const parsed = JSON.parse(item.body.content);
-      if (item.msg_type === "text" && typeof parsed.text === "string") {
-        return parsed.text.trim();
-      }
-      if (item.msg_type === "interactive") {
-        // Best-effort extract text from card
-        const raw = JSON.stringify(parsed);
-        return raw.length > 400 ? `${raw.slice(0, 400)}…` : raw;
-      }
-      return undefined;
+      return parseQuotedMessageItems(res?.data?.items, messageId, options.maxImages ?? 5);
     } catch {
-      return undefined;
+      return { text: undefined, images: [], truncatedImages: 0 };
     }
+  }
+
+  async getMessageSnippet(messageId) {
+    const ctx = await this.getMessageContext(messageId);
+    return ctx.text;
   }
 
   async addReaction(messageId, emojiType = "OnIt") {

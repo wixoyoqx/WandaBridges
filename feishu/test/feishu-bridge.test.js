@@ -1,7 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { Readable } from "node:stream";
 import { loadFeishuConfig, parseAllowedOpenIds, sanitizeFeishuChildEnv } from "../src/config.js";
-import { EventDeduplicator, parseFeishuMessageEvent, parsePostContent } from "../src/message-parser.js";
+import {
+  EventDeduplicator,
+  parseFeishuMessageEvent,
+  parsePostContent,
+  parseQuotedMessageItems,
+} from "../src/message-parser.js";
+import { FEISHU_MAX_IMAGE_BYTES, FeishuApi } from "../src/feishu-api.js";
 import { buildApprovalCard, buildQuestionCard, buildReplyCard, splitMarkdown } from "../src/cards.js";
 import { createFeishuBridge } from "../src/bridge.js";
 import {
@@ -435,4 +442,412 @@ test("runQrOnboarding supports create mode, update mode, Lark switch, and CLI ar
   const envOut = upsertEnvValue("FEISHU_APP_ID=old\nOTHER=1\n", "FEISHU_APP_ID", "cli_a1b2c3d4e5f60708");
   assert.match(envOut, /^FEISHU_APP_ID=cli_a1b2c3d4e5f60708$/m);
   assert.match(envOut, /^OTHER=1$/m);
+});
+
+test("parseQuotedMessageItems parses image, post, interactive cards, merge_forward, and truncation", () => {
+  // 1. Single image message
+  const imgRes = parseQuotedMessageItems(
+    [{ message_id: "om_img_p", msg_type: "image", body: { content: JSON.stringify({ image_key: "img_v3_single" }) } }],
+    "om_img_p",
+  );
+  assert.equal(imgRes.text, undefined);
+  assert.equal(imgRes.truncatedImages, 0);
+  assert.deepEqual(imgRes.images, [
+    { messageId: "om_img_p", imageKey: "img_v3_single", msgType: "image", fromMergeForward: false },
+  ]);
+
+  // 2. Post message (zh_cn wrapped & unwrapped)
+  const postWrapped = parseQuotedMessageItems(
+    [
+      {
+        message_id: "om_post_1",
+        msg_type: "post",
+        body: {
+          content: JSON.stringify({
+            zh_cn: {
+              title: "测试贴",
+              content: [[{ tag: "text", text: "看图说话" }, { tag: "img", image_key: "img_v3_post_1" }]],
+            },
+          }),
+        },
+      },
+    ],
+    "om_post_1",
+  );
+  assert.equal(postWrapped.text, "测试贴\n看图说话");
+  assert.deepEqual(postWrapped.images, [
+    { messageId: "om_post_1", imageKey: "img_v3_post_1", msgType: "post", fromMergeForward: false },
+  ]);
+
+  const postUnwrapped = parseQuotedMessageItems(
+    [
+      {
+        message_id: "om_post_2",
+        msg_type: "post",
+        body: {
+          content: JSON.stringify({
+            title: "Unwrapped",
+            content: [[{ tag: "text", text: "hello" }, { tag: "img", image_key: "img_v3_post_2" }]],
+          }),
+        },
+      },
+    ],
+    "om_post_2",
+  );
+  assert.equal(postUnwrapped.text, "Unwrapped\nhello");
+  assert.deepEqual(postUnwrapped.images, [
+    { messageId: "om_post_2", imageKey: "img_v3_post_2", msgType: "post", fromMergeForward: false },
+  ]);
+
+  // 3. Downgraded interactive card + Schema 2.0 card with img_key & markdown image
+  const downgradedCard = parseQuotedMessageItems(
+    [
+      {
+        message_id: "om_card_1",
+        msg_type: "interactive",
+        body: {
+          content: JSON.stringify({
+            title: null,
+            elements: [
+              [
+                { tag: "img", image_key: "img_v3_02ad_e19fca1f-912a-450e-95de-3c229091b53g" },
+                { tag: "text", text: "请升级至最新版本客户端，以查看内容" },
+                { tag: "text", text: "" },
+              ],
+            ],
+          }),
+        },
+      },
+    ],
+    "om_card_1",
+  );
+  assert.equal(downgradedCard.text, undefined);
+  assert.deepEqual(downgradedCard.images, [
+    {
+      messageId: "om_card_1",
+      imageKey: "img_v3_02ad_e19fca1f-912a-450e-95de-3c229091b53g",
+      msgType: "interactive",
+      fromMergeForward: false,
+    },
+  ]);
+
+  const schema2Card = parseQuotedMessageItems(
+    [
+      {
+        message_id: "om_card_2",
+        msg_type: "interactive",
+        body: {
+          content: JSON.stringify({
+            schema: "2.0",
+            header: { title: { tag: "plain_text", content: "评测图表" } },
+            body: {
+              elements: [
+                { tag: "img", img_key: "img_v3_schema2_top" },
+                { tag: "markdown", content: "补充说明：\n![chart](img_v3_schema2_md)" },
+              ],
+            },
+          }),
+        },
+      },
+    ],
+    "om_card_2",
+  );
+  assert.equal(schema2Card.text, "评测图表\n补充说明：\n![chart](img_v3_schema2_md)");
+  assert.deepEqual(
+    schema2Card.images.map((i) => i.imageKey),
+    ["img_v3_schema2_top", "img_v3_schema2_md"],
+  );
+
+  // 4. merge_forward multi-item + truncation
+  const mergeRes = parseQuotedMessageItems(
+    [
+      { message_id: "om_mf_root", msg_type: "merge_forward", body: { content: "{}" } },
+      { message_id: "om_mf_1", msg_type: "text", body: { content: JSON.stringify({ text: "子消息文字" }) } },
+      { message_id: "om_mf_2", msg_type: "image", body: { content: JSON.stringify({ image_key: "img_mf_a" }) } },
+      { message_id: "om_mf_3", msg_type: "image", body: { content: JSON.stringify({ image_key: "img_mf_b" }) } },
+      { message_id: "om_mf_4", msg_type: "image", body: { content: JSON.stringify({ image_key: "img_mf_c" }) } },
+    ],
+    "om_mf_root",
+    2,
+  );
+  assert.equal(mergeRes.text, "子消息文字");
+  assert.equal(mergeRes.truncatedImages, 1);
+  assert.deepEqual(mergeRes.images, [
+    { messageId: "om_mf_2", imageKey: "img_mf_a", msgType: "image", fromMergeForward: true },
+    { messageId: "om_mf_3", imageKey: "img_mf_b", msgType: "image", fromMergeForward: true },
+  ]);
+});
+
+test("FeishuApi.getMessageContext and downloadImageByKey fetch quoted context and enforce maxBytes", async () => {
+  const fakeClient = {
+    im: {
+      v1: {
+        message: {
+          async get({ path }) {
+            return {
+              data: {
+                items: [
+                  {
+                    message_id: path.message_id,
+                    msg_type: "post",
+                    body: {
+                      content: JSON.stringify({
+                        zh_cn: {
+                          title: "公告",
+                          content: [[{ tag: "text", text: "详情" }, { tag: "img", image_key: "img_v3_ctx" }]],
+                        },
+                      }),
+                    },
+                  },
+                ],
+              },
+            };
+          },
+        },
+        image: {
+          async get({ path }) {
+            const bytes = path.image_key === "img_big" ? Buffer.alloc(1024, 1) : Buffer.from("png-bytes");
+            return {
+              headers: { "content-type": "image/png; charset=utf-8" },
+              getReadableStream() {
+                return Readable.from([bytes]);
+              },
+            };
+          },
+        },
+      },
+    },
+  };
+
+  const api = new FeishuApi(fakeClient);
+  const ctx = await api.getMessageContext("om_parent_1");
+  assert.equal(ctx.text, "公告\n详情");
+  assert.deepEqual(ctx.images, [
+    { messageId: "om_parent_1", imageKey: "img_v3_ctx", msgType: "post", fromMergeForward: false },
+  ]);
+  assert.equal(await api.getMessageSnippet("om_parent_1"), "公告\n详情");
+
+  const img = await api.downloadImageByKey("img_ok", 1024);
+  assert.equal(img.mimeType, "image/png");
+  assert.equal(img.data.toString(), "png-bytes");
+
+  await assert.rejects(() => api.downloadImageByKey("img_big", 512), /附件体积超过限制/);
+});
+
+test("bridge downloads quoted images, handles interactive card fallback/234043, and enforces 10 MB cap", async () => {
+  const sentTexts = [];
+  const submittedBatches = [];
+  const prompts = [];
+  const contexts = new Map();
+  const resourceHandlers = new Map();
+  const imageKeyHandlers = new Map();
+
+  const fakeApi = {
+    async sendCard() {
+      return "om_card_1";
+    },
+    async patchCard() {},
+    async sendText(chatId, text) {
+      sentTexts.push({ chatId, text });
+      return `om_txt_${sentTexts.length}`;
+    },
+    async sendImage() {
+      return "om_img_out";
+    },
+    async sendFile() {
+      return "om_file_out";
+    },
+    async addReaction() {
+      return "react_1";
+    },
+    async deleteReaction() {},
+    async getMessageContext(messageId) {
+      return contexts.get(messageId) ?? { text: undefined, images: [], truncatedImages: 0 };
+    },
+    async downloadMessageResource(messageId, fileKey, type, maxBytes) {
+      const fn = resourceHandlers.get(`${messageId}:${fileKey}`);
+      if (!fn) throw new Error(`missing resource ${messageId}:${fileKey}`);
+      return fn(maxBytes, type);
+    },
+    async downloadImageByKey(imageKey, maxBytes) {
+      const fn = imageKeyHandlers.get(imageKey);
+      if (!fn) throw new Error(`missing imageKey ${imageKey}`);
+      return fn(maxBytes);
+    },
+  };
+
+  const fakeManager = {
+    onEvent() {
+      return () => {};
+    },
+    locale: () => "zh",
+    footerEnabled: () => false,
+    outboundBaseCwd: () => "/tmp",
+    hasPendingTextQuestion: () => false,
+    async submitBatch(chatKey, batch) {
+      const total = batch.images.reduce((sum, img) => sum + img.data.byteLength, 0);
+      assert.ok(total <= FEISHU_MAX_IMAGE_BYTES, "batch images must stay within 10 MB");
+      submittedBatches.push({ chatKey, batch });
+    },
+    async prompt(chatKey, text) {
+      prompts.push({ chatKey, text });
+    },
+  };
+
+  const config = {
+    core: { defaultCwd: "/root/.wanda/workspace" },
+    feishu: {
+      allowedOpenIds: new Set(["ou_allowed_12345678"]),
+      allowGroup: false,
+      replyWithOpenIdHint: true,
+      streamThrottleMs: 300,
+      maxInboundBytes: 20 * 1024 * 1024,
+      enableReactions: true,
+    },
+  };
+
+  const bridge = createFeishuBridge({
+    config,
+    manager: fakeManager,
+    api: fakeApi,
+    getBackendInfo: () => ({ wandaVersion: "2.4.0", version: "1.6.0", pid: 1, connected: true }),
+    getWsStatus: () => ({ state: "connected" }),
+  });
+
+  // Case 1: Quoted post with text + image -> downloadMessageResource + submitBatch
+  contexts.set("om_q_post", {
+    text: "引用正文",
+    images: [{ messageId: "om_q_post", imageKey: "img_q_post", msgType: "post", fromMergeForward: false }],
+    truncatedImages: 0,
+  });
+  resourceHandlers.set("om_q_post:img_q_post", async () => ({
+    data: Buffer.from("post-image-data"),
+    mimeType: "image/jpeg",
+  }));
+
+  bridge.handleMessageEvent({
+    event_id: "ev_q_post",
+    sender: { sender_type: "user", sender_id: { open_id: "ou_allowed_12345678" } },
+    message: {
+      message_id: "om_reply_1",
+      parent_id: "om_q_post",
+      chat_id: "oc_chat_1",
+      chat_type: "p2p",
+      message_type: "text",
+      content: JSON.stringify({ text: "帮我看看这张图" }),
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(submittedBatches.length, 1);
+  assert.equal(submittedBatches[0].batch.images.length, 1);
+  assert.equal(submittedBatches[0].batch.images[0].data.toString(), "post-image-data");
+  assert.equal(submittedBatches[0].batch.text, "[引用消息]\n引用正文\n\n帮我看看这张图");
+
+  // Case 2a: Quoted interactive card where downloadImageByKey succeeds (bot-uploaded card image)
+  contexts.set("om_q_card_ok", {
+    text: undefined,
+    images: [{ messageId: "om_q_card_ok", imageKey: "img_card_bot", msgType: "interactive", fromMergeForward: false }],
+    truncatedImages: 0,
+  });
+  imageKeyHandlers.set("img_card_bot", async () => ({
+    data: Buffer.from("bot-card-image"),
+    mimeType: "image/png",
+  }));
+
+  bridge.handleMessageEvent({
+    event_id: "ev_q_card_ok",
+    sender: { sender_type: "user", sender_id: { open_id: "ou_allowed_12345678" } },
+    message: {
+      message_id: "om_reply_2",
+      parent_id: "om_q_card_ok",
+      chat_id: "oc_chat_1",
+      chat_type: "p2p",
+      message_type: "text",
+      content: JSON.stringify({ text: "解析卡片图片" }),
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(submittedBatches.length, 2);
+  assert.equal(submittedBatches[1].batch.images[0].data.toString(), "bot-card-image");
+  assert.equal(submittedBatches[1].batch.text, "[引用消息包含 1 张图片]\n\n解析卡片图片");
+
+  // Case 2b: Quoted interactive card fails (234043) -> sends friendly notice and still delivers prompt
+  contexts.set("om_q_card_234043", {
+    text: undefined,
+    images: [{ messageId: "om_q_card_234043", imageKey: "img_card_3p", msgType: "interactive", fromMergeForward: false }],
+    truncatedImages: 0,
+  });
+  imageKeyHandlers.set("img_card_3p", async () => {
+    const err = new Error("forbidden");
+    err.code = 234001;
+    throw err;
+  });
+  resourceHandlers.set("om_q_card_234043:img_card_3p", async () => {
+    const err = new Error("Feishu resource error 234043");
+    err.code = 234043;
+    throw err;
+  });
+
+  bridge.handleMessageEvent({
+    event_id: "ev_q_card_fail",
+    sender: { sender_type: "user", sender_id: { open_id: "ou_allowed_12345678" } },
+    message: {
+      message_id: "om_reply_3",
+      parent_id: "om_q_card_234043",
+      chat_id: "oc_chat_1",
+      chat_type: "p2p",
+      message_type: "text",
+      content: JSON.stringify({ text: "Mistral 5 怎么样" }),
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].text, "Mistral 5 怎么样");
+  assert.ok(sentTexts.some((t) => t.text.includes("234043") && t.text.includes("单独转发")));
+
+  // Case 3: 10 MB cumulative cap across current + quoted images
+  contexts.set("om_q_cap", {
+    text: undefined,
+    images: [
+      { messageId: "om_q_cap", imageKey: "img_q_3mb", msgType: "image", fromMergeForward: false },
+      { messageId: "om_q_cap", imageKey: "img_q_overflow", msgType: "image", fromMergeForward: false },
+    ],
+    truncatedImages: 0,
+  });
+  resourceHandlers.set("om_reply_4:img_cur_8mb", async () => ({
+    data: Buffer.alloc(8 * 1024 * 1024, 1),
+    mimeType: "image/png",
+  }));
+  resourceHandlers.set("om_q_cap:img_q_3mb", async (maxBytes) => {
+    const size = 3 * 1024 * 1024;
+    if (maxBytes && size > maxBytes) {
+      throw new Error(`附件体积超过限制（最大 ${Math.round(maxBytes / 1024 / 1024)} MB）`);
+    }
+    return { data: Buffer.alloc(size, 2), mimeType: "image/png" };
+  });
+  resourceHandlers.set("om_q_cap:img_q_overflow", async () => ({
+    data: Buffer.alloc(1024 * 1024, 3),
+    mimeType: "image/png",
+  }));
+
+  bridge.handleMessageEvent({
+    event_id: "ev_q_cap",
+    sender: { sender_type: "user", sender_id: { open_id: "ou_allowed_12345678" } },
+    message: {
+      message_id: "om_reply_4",
+      parent_id: "om_q_cap",
+      chat_id: "oc_chat_1",
+      chat_type: "p2p",
+      message_type: "image",
+      content: JSON.stringify({ image_key: "img_cur_8mb" }),
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(submittedBatches.length, 3);
+  assert.equal(submittedBatches[2].batch.images.length, 2);
+  assert.equal(submittedBatches[2].batch.images[0].data.byteLength, 8 * 1024 * 1024);
+  assert.equal(submittedBatches[2].batch.images[1].data.byteLength, 1024 * 1024);
+  assert.ok(sentTexts.some((t) => t.text.includes("引用图片下载失败")));
+
+  bridge.dispose();
 });
