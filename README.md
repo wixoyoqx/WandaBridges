@@ -36,27 +36,44 @@
 
 ---
 
-## 二、安装代码
+## 二、一键安装（推荐）
+
+复制下面这一行命令到服务器终端运行：
 
 ```bash
-git clone https://github.com/wixoyoqx/WandaBridges.git
-cd WandaBridges
-
-# 同时安装飞书与微信桥接（不会覆盖已有的 .env 与 state/）
-./install.sh
-
-# 或仅安装其中一个渠道
-./install.sh feishu
-./install.sh weixin
+curl -fsSL https://raw.githubusercontent.com/wixoyoqx/WandaBridges/main/install.sh | bash
 ```
+
+在交互终端中运行后，会弹出菜单让你选择要安装的渠道：
+
+```text
+请选择要安装的 Wanda 桥接渠道：
+  [1] 飞书 + 微信（全部，默认）
+  [2] 仅飞书 (wanda-feishu)
+  [3] 仅微信 (wanda-weixin)
+```
+
+> 跳过菜单直接传参（适合自动化或非交互环境）：在命令末尾加上 `-s -- all`、`-s -- feishu` 或 `-s -- weixin`（未传参且无交互终端时默认安装全部 `all`）。
+
+<details>
+<summary>或从源码手动安装（适合开发者 / 先审计再运行）</summary>
+
+```bash
+git clone https://github.com/wixoyoqx/WandaBridges.git ~/.wanda/src/WandaBridges && ~/.wanda/src/WandaBridges/install.sh
+```
+
+> 如需跳过菜单直接指定单个渠道，可在末尾加上 `feishu` 或 `weixin`。
+
+</details>
 
 `install.sh` 会自动完成以下动作：
 
-1. 将代码同步至 `~/.wanda/<channel>/app/`（支持通过环境变量 `WANDA_HOME` 自定义根目录）；
-2. 首次安装时从 `.env.example` 初始化 `~/.wanda/<channel>/.env`（权限 `0600`），**绝不覆盖已有 `.env` 或 `state/`**；
-3. 在 `~/.wanda/<channel>/app/` 内执行 `npm ci` 安装依赖；
-4. 在 `~/.local/bin/` 生成 `wanda-feishu` / `wanda-weixin` **CLI 包装脚本**（锁定检测到的 Node.js `>= 24` 路径并透传安装时的 `WANDA_HOME`）；
-5. 若未检测到 `core-runtime.js` 或 `~/.local/bin` 不在 `PATH` 中，会输出对应提示。
+1. 若通过 `curl | bash` 远程运行，会自动将仓库克隆（或更新）到 `~/.wanda/src/WandaBridges`（支持通过 `WANDA_BRIDGES_REPO_DIR` 自定义源码路径）；
+2. 将应用代码同步至 `~/.wanda/<channel>/app/`（支持通过环境变量 `WANDA_HOME` 自定义根目录）；
+3. 首次安装时从 `.env.example` 初始化 `~/.wanda/<channel>/.env`（权限 `0600`），**绝不覆盖已有 `.env` 或 `state/`**；
+4. 在 `~/.wanda/<channel>/app/` 内执行 `npm ci` 安装依赖；
+5. 在 `~/.local/bin/` 生成 `wanda-feishu` / `wanda-weixin` **CLI 包装脚本**（锁定检测到的 Node.js `>= 24` 路径并透传安装时的 `WANDA_HOME`）；
+6. 若未检测到 `core-runtime.js` 或 `~/.local/bin` 不在 `PATH` 中，会输出对应提示。
 
 > **提示**：`.env.example` 默认不再硬编码后端 CLI 路径（如 `/root/.local/bin/agy`），会自动从 `PATH` 查找。如果你的 `agy` 不在默认 `PATH` 中，请在 `~/.wanda/<channel>/.env` 中取消注释并填写绝对路径：
 > ```ini
@@ -103,21 +120,23 @@ wanda-weixin run       # 前台运行（调试或无 systemd 环境）
 
 ## 五、升级与更新
 
+再次运行同一条一键安装命令（脚本会自动在 `~/.wanda/src/WandaBridges` 执行 `git pull --ff-only` 并重新部署）：
+
 ```bash
-cd WandaBridges
-git pull
+curl -fsSL https://raw.githubusercontent.com/wixoyoqx/WandaBridges/main/install.sh | bash
+```
 
-# 按需更新全部或单个渠道
-./install.sh
-# 或 ./install.sh feishu / ./install.sh weixin
+更新后重启你启用的后台服务即可生效：
 
-# 重启对应后台服务使新代码生效
+```bash
 wanda-feishu restart
 wanda-weixin restart
 ```
 
+> 若你是在自定义本地仓库目录中安装的，也可以在该目录执行 `git pull && ./install.sh` 后重启对应服务。
+
 - `install.sh` 会保留原有 `.env` 与 `state/`，仅刷新应用代码与 `.env.example`。若新版本引入了可选环境变量，可对照 `~/.wanda/<channel>/.env.example` 按需补充（未填写项均使用默认行为）。
-- 若服务器上更换了 Node.js 安装路径或修改了 `PATH`，请重新执行 `./install.sh <channel>`、再运行 `wanda-<channel> install && wanda-<channel> restart` 以刷新 systemd 服务文件中的 `ExecStart` 和 `PATH`。
+- 若服务器上更换了 Node.js 安装路径或修改了 `PATH`，请重新执行安装命令、再运行 `wanda-<channel> install && wanda-<channel> restart` 以刷新 systemd 服务文件中的 `ExecStart` 和 `PATH`。
 
 ---
 
@@ -158,6 +177,8 @@ wanda-feishu uninstall
 rm -f "$HOME/.local/bin/wanda-feishu"
 rm -rf "$HOME/.wanda/feishu"
 ```
+
+如果两个渠道都已卸载且不再使用，也可顺手清理一键安装拉取的源码缓存：`rm -rf "$HOME/.wanda/src/WandaBridges"`。
 
 如果之前为飞书注册过 Antigravity MCP（如 `skill-curator`、`browser`），可按需使用 `agy mcp remove <名称>` 移除。
 

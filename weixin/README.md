@@ -1,6 +1,10 @@
 # Wanda 微信机器人接入指南
 
-> **前置安装**：本指南假设你已完成仓库根目录 [`../README.md`](../README.md) 中的环境准备（Node.js `>= 24`、Wanda 核心运行时、后端 CLI、`loginctl enable-linger` 及 `PATH`），并已执行 `./install.sh weixin` 安装好 `wanda-weixin` 命令。
+> **前置安装**：请先按仓库根目录 [`../README.md`](../README.md) 准备好环境（Node.js `>= 24`、Wanda 核心运行时、后端 CLI、`loginctl enable-linger` 及 `PATH`），然后执行以下命令一键安装 `wanda-weixin`（或在本地仓库目录运行 `./install.sh weixin`）：
+>
+> ```bash
+> curl -fsSL https://raw.githubusercontent.com/wixoyoqx/WandaBridges/main/install.sh | bash -s -- weixin
+> ```
 
 本桥接服务基于 Wanda 核心运行时 (`~/.wanda/app/dist/core-runtime.js`) 与腾讯微信官方 **iLink Bot 协议**（与 Hermes Agent / OpenClaw 相同的个人微信扫码接入协议）构建：
 

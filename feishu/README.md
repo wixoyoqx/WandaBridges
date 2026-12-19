@@ -1,6 +1,10 @@
 # Wanda 飞书机器人接入指南
 
-> **前置安装**：本指南假设你已完成仓库根目录 [`../README.md`](../README.md) 中的环境准备（Node.js `>= 24`、Wanda 核心运行时、后端 CLI、`loginctl enable-linger` 及 `PATH`），并已执行 `./install.sh feishu` 安装好 `wanda-feishu` 命令。
+> **前置安装**：请先按仓库根目录 [`../README.md`](../README.md) 准备好环境（Node.js `>= 24`、Wanda 核心运行时、后端 CLI、`loginctl enable-linger` 及 `PATH`），然后执行以下命令一键安装 `wanda-feishu`（或在本地仓库目录运行 `./install.sh feishu`）：
+>
+> ```bash
+> curl -fsSL https://raw.githubusercontent.com/wixoyoqx/WandaBridges/main/install.sh | bash -s -- feishu
+> ```
 
 本桥接服务基于 Wanda 核心运行时 (`~/.wanda/app/dist/core-runtime.js`) 与飞书官方 Node SDK (`@larksuiteoapi/node-sdk`) 构建：
 
