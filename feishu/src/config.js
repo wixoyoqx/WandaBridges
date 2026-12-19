@@ -99,12 +99,13 @@ export function loadFeishuConfig(env = process.env, home = homedir(), options = 
   const autoSkillModel = String(env.FEISHU_AUTO_SKILL_MODEL ?? "gemini-4-hydrogen-medium").trim() || "gemini-4-hydrogen-medium";
   const autoSkillTimeoutMs = parsePositiveInt(env.FEISHU_AUTO_SKILL_TIMEOUT_SEC, 90, 15, 300, "FEISHU_AUTO_SKILL_TIMEOUT_SEC") * 1000;
 
-  // Default STATE_FILE to ~/.wanda/feishu/state/state.json so it never collides with Telegram Wanda.
+  // Default STATE_FILE and DEFAULT_CWD under WANDA_HOME so it never collides with Telegram Wanda.
+  const wandaHomeRaw = (env.WANDA_HOME?.trim() || "~/.wanda").replace(/\/+$/, "");
   const coreEnv = {
     ...env,
-    STATE_FILE: env.STATE_FILE?.trim() || "~/.wanda/feishu/state/state.json",
-    DEFAULT_CWD: env.DEFAULT_CWD?.trim() || "~/.wanda/workspace",
-    WANDA_HOME: env.WANDA_HOME?.trim() || "~/.wanda",
+    STATE_FILE: env.STATE_FILE?.trim() || `${wandaHomeRaw}/feishu/state/state.json`,
+    DEFAULT_CWD: env.DEFAULT_CWD?.trim() || `${wandaHomeRaw}/workspace`,
+    WANDA_HOME: wandaHomeRaw,
   };
   const core = loadCoreRuntimeConfig(coreEnv, home, { readOnly: options.readOnly });
 

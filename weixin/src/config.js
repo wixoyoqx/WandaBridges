@@ -126,13 +126,14 @@ export function loadWeixinConfig(env = process.env, home = homedir(), options = 
     "WEIXIN_POLL_TIMEOUT_MS",
   );
 
-  // Default STATE_FILE to ~/.wanda/weixin/state/state.json so it never collides with Telegram or Feishu Wanda.
-  const stateFileRaw = env.STATE_FILE?.trim() || "~/.wanda/weixin/state/state.json";
+  // Default STATE_FILE and DEFAULT_CWD under WANDA_HOME so it never collides with Telegram or Feishu Wanda.
+  const wandaHomeRaw = (env.WANDA_HOME?.trim() || "~/.wanda").replace(/\/+$/, "");
+  const stateFileRaw = env.STATE_FILE?.trim() || `${wandaHomeRaw}/weixin/state/state.json`;
   const coreEnv = {
     ...env,
     STATE_FILE: stateFileRaw,
-    DEFAULT_CWD: env.DEFAULT_CWD?.trim() || "~/.wanda/workspace",
-    WANDA_HOME: env.WANDA_HOME?.trim() || "~/.wanda",
+    DEFAULT_CWD: env.DEFAULT_CWD?.trim() || `${wandaHomeRaw}/workspace`,
+    WANDA_HOME: wandaHomeRaw,
   };
   const core = loadCoreRuntimeConfig(coreEnv, home, { readOnly: options.readOnly });
   const stateDir = dirname(expandPath(stateFileRaw, home));

@@ -24,7 +24,12 @@ import {
 } from "./onboarding.js";
 
 const HOME = homedir();
-const FEISHU_DIR = resolve(HOME, ".wanda/feishu");
+const DEFAULT_WANDA_HOME = resolve(HOME, ".wanda");
+const expandTilde = (p) => p.replace(/^~(?=\/|$)/, HOME);
+const WANDA_HOME = process.env.WANDA_HOME?.trim()
+  ? resolve(expandTilde(process.env.WANDA_HOME.trim()))
+  : DEFAULT_WANDA_HOME;
+const FEISHU_DIR = resolve(WANDA_HOME, "feishu");
 const ENV_FILE = resolve(FEISHU_DIR, ".env");
 const ENV_EXAMPLE_FILE = resolve(FEISHU_DIR, ".env.example");
 const APP_DIR = resolve(FEISHU_DIR, "app");
@@ -159,9 +164,22 @@ function runSystemctl(args, inherit = true) {
   return res;
 }
 
+function buildServicePath(nodeBin) {
+  const parts = [
+    dirname(nodeBin),
+    resolve(HOME, ".local/bin"),
+    ...(process.env.PATH || "/usr/local/bin:/usr/bin:/bin").split(":"),
+  ];
+  return [...new Set(parts.map((p) => p.trim()).filter(Boolean))].join(":");
+}
+
 function buildServiceUnit() {
   const nodeBin = process.execPath;
-  const pathEnv = process.env.PATH || "/usr/bin:/root/.local/bin:/usr/local/bin:/bin";
+  const pathEnv = buildServicePath(nodeBin);
+  const envLines = [`Environment="PATH=${pathEnv}"`];
+  if (WANDA_HOME !== DEFAULT_WANDA_HOME) {
+    envLines.push(`Environment="WANDA_HOME=${WANDA_HOME}"`);
+  }
   return [
     "[Unit]",
     "Description=Wanda Feishu Bot Bridge",
@@ -174,7 +192,7 @@ function buildServiceUnit() {
     "Type=simple",
     `WorkingDirectory=${APP_DIR}`,
     `ExecStart="${nodeBin}" "--env-file=${ENV_FILE}" "${ENTRY_FILE}"`,
-    `Environment="PATH=${pathEnv}"`,
+    ...envLines,
     "Restart=on-failure",
     "RestartSec=10",
     "TimeoutStopSec=15",
@@ -226,7 +244,7 @@ async function cmdDoctor() {
     return 1;
   }
 
-  const tgState = canonicalPath(resolve(HOME, ".wanda/state/state.json"));
+  const tgState = canonicalPath(resolve(WANDA_HOME, "state/state.json"));
   const fsState = canonicalPath(cfg.core.stateFile);
   if (fsState === tgState) {
     fail(`STATE_FILE 与 Telegram Wanda 冲突 (${fsState})，请使用独立路径如 ~/.wanda/feishu/state/state.json`);

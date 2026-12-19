@@ -2,9 +2,15 @@ import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 
-export const WANDA_CORE_PATH = process.env.WANDA_CORE_PATH
-  ? resolve(process.env.WANDA_CORE_PATH)
-  : resolve(homedir(), ".wanda/app/dist/core-runtime.js");
+const HOME = homedir();
+const expandTilde = (p) => p.replace(/^~(?=\/|$)/, HOME);
+const DEFAULT_WANDA_HOME = process.env.WANDA_HOME?.trim()
+  ? resolve(expandTilde(process.env.WANDA_HOME.trim()))
+  : resolve(HOME, ".wanda");
+
+export const WANDA_CORE_PATH = process.env.WANDA_CORE_PATH?.trim()
+  ? resolve(expandTilde(process.env.WANDA_CORE_PATH.trim()))
+  : resolve(DEFAULT_WANDA_HOME, "app/dist/core-runtime.js");
 
 const wandaCore = await import(pathToFileURL(WANDA_CORE_PATH).href);
 
