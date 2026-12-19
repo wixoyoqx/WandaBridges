@@ -5,6 +5,33 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WANDA_HOME="${WANDA_HOME:-$HOME/.wanda}"
 BIN_DIR="${HOME}/.local/bin"
 
+resolve_node24() {
+  local cand major
+  if command -v node >/dev/null 2>&1; then
+    cand="$(command -v node)"
+    major="$("$cand" -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || echo 0)"
+    if [ "${major:-0}" -ge 24 ]; then
+      echo "$cand"
+      return 0
+    fi
+  fi
+  local nvm_dir="${NVM_DIR:-$HOME/.nvm}"
+  for cand in $(ls -d "${nvm_dir}"/versions/node/v*/bin/node 2>/dev/null | sort -Vr); do
+    [ -x "$cand" ] || continue
+    major="$("$cand" -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || echo 0)"
+    if [ "${major:-0}" -ge 24 ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  command -v node || true
+}
+
+NODE_BIN="$(resolve_node24)"
+if [ -n "${NODE_BIN}" ] && [ -x "${NODE_BIN}" ]; then
+  export PATH="$(dirname "${NODE_BIN}"):${PATH}"
+fi
+
 usage() {
   echo "用法: $0 [all|feishu|weixin]"
 }
@@ -50,8 +77,22 @@ install_channel() {
     (cd "${target_app}" && npm install --no-audit --no-fund)
   fi
 
-  # 创建 CLI 软链接
-  ln -sf "${target_app}/src/cli.js" "${BIN_DIR}/wanda-${channel}"
+  # 创建 CLI 入口包装脚本（确保始终使用 Node.js >= 24）
+  rm -f "${BIN_DIR}/wanda-${channel}"
+  cat > "${BIN_DIR}/wanda-${channel}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+NODE_BIN="${NODE_BIN}"
+if [ -z "\$NODE_BIN" ] || [ ! -x "\$NODE_BIN" ]; then
+  NODE_BIN="\$(command -v node || true)"
+fi
+if [ -z "\$NODE_BIN" ] || [ ! -x "\$NODE_BIN" ]; then
+  echo "[FAIL] Node.js >= 24 not found." >&2
+  exit 1
+fi
+exec "\$NODE_BIN" "${target_app}/src/cli.js" "\$@"
+EOF
+  chmod +x "${BIN_DIR}/wanda-${channel}"
   echo "✅ wanda-${channel} 已就绪（CLI: ${BIN_DIR}/wanda-${channel}）"
 }
 

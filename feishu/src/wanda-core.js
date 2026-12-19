@@ -9,6 +9,18 @@ export const WANDA_CORE_PATH = process.env.WANDA_CORE_PATH
 const WANDA_DIST_DIR = dirname(WANDA_CORE_PATH);
 const importDist = (rel) => import(pathToFileURL(resolve(WANDA_DIST_DIR, rel)).href);
 
+const importDistFirst = async (...rels) => {
+  let lastErr;
+  for (const rel of rels) {
+    try {
+      return await importDist(rel);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+};
+
 const [
   wandaCore,
   skillsStore,
@@ -24,7 +36,7 @@ const [
   importDist("bridge/skills/format.js"),
   importDist("bridge/skills/audit.js"),
   importDist("bridge/session/prompts.js"),
-  importDist("acp-proxy/framing.js"),
+  importDistFirst("core/ndjson.js", "acp-proxy/framing.js"),
 ]);
 
 export const {
