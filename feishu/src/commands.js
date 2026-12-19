@@ -65,51 +65,59 @@ function parseSlashCommand(text) {
   };
 }
 
-function buildConfigPickerCard({ title, currentValue, items, configId }) {
+export function buildConfigPickerCard({ title, currentValue, items, configId }) {
+  const cmdName = configId === "thought_level" ? "effort" : configId;
   const elements = [
     {
       tag: "markdown",
-      content: `当前值：\`${currentValue || "默认"}\`\n点击下方按钮切换，或直接发送 \`/${configId === "thought_level" ? "effort" : configId} <值>\`：`,
+      content: `当前值：\`${currentValue || "默认"}\`\n点击下方按钮切换，或直接发送 \`/${cmdName} <值>\`：`,
     },
   ];
 
   const visible = items.slice(0, 20);
-  if (visible.length) {
+  for (const item of visible) {
+    const isSelected = item.value === currentValue;
+    const label = (isSelected ? "✓ " : "") + (item.name || item.value);
     elements.push({
-      tag: "column_set",
-      flex_mode: "flow",
-      horizontal_spacing: "8px",
-      columns: visible.map((item) => ({
-        tag: "column",
-        width: "auto",
-        elements: [
-          {
-            tag: "button",
-            text: {
-              tag: "plain_text",
-              content: (item.value === currentValue ? "✓ " : "") + (item.name || item.value).slice(0, 48),
-            },
-            type: item.value === currentValue ? "primary" : "default",
-            behaviors: [
-              {
-                type: "callback",
-                value: {
-                  kind: "config",
-                  configId,
-                  value: item.value,
-                },
-              },
-            ],
+      tag: "interactive_container",
+      width: "fill",
+      height: "auto",
+      background_style: isSelected ? "blue-50" : "default",
+      has_border: true,
+      border_color: isSelected ? "blue-500" : "grey-300",
+      corner_radius: "6px",
+      padding: "8px 12px 8px 12px",
+      horizontal_align: "left",
+      vertical_align: "center",
+      behaviors: [
+        {
+          type: "callback",
+          value: {
+            kind: "config",
+            configId,
+            value: item.value,
           },
-        ],
-      })),
+        },
+      ],
+      elements: [
+        {
+          tag: "div",
+          text: {
+            tag: "plain_text",
+            content: label.slice(0, 60),
+            text_size: "normal",
+            text_color: isSelected ? "blue" : "default",
+            text_align: "left",
+          },
+        },
+      ],
     });
   }
 
   if (items.length > 20) {
     elements.push({
       tag: "markdown",
-      content: `<font color='grey'>共 ${items.length} 项，仅显示前 20 项；可输入 /model <关键词> 筛选。</font>`,
+      content: `<font color='grey'>共 ${items.length} 项，仅显示前 20 项；可输入 /${cmdName} <关键词> 筛选。</font>`,
     });
   }
 

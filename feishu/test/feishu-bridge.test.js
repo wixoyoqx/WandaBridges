@@ -33,6 +33,7 @@ import {
   runQrOnboarding,
 } from "../src/onboarding.js";
 import { parseInitArgs, upsertEnvValue } from "../src/cli.js";
+import { buildConfigPickerCard } from "../src/commands.js";
 
 test("config validates appId, open_ids, and strips secrets from child env", () => {
   assert.throws(
@@ -1246,4 +1247,81 @@ test("bridge supports Session Allow lifecycle, bg isolation, rollback on expired
   assert.equal(sentCards.length, cardsAfterResume + 1, "/resume must invalidate Session Allow");
 
   bridge.dispose();
+});
+
+test("buildConfigPickerCard stacks full-width left-aligned interactive rows vertically and caps at 20 items", () => {
+  const items = Array.from({ length: 23 }, (_, i) => ({
+    value: `model-${i}`,
+    name: `Gemini Model Option ${i}`,
+  }));
+
+  const card = buildConfigPickerCard({
+    title: "切换模型",
+    currentValue: "model-1",
+    items,
+    configId: "model",
+  });
+
+  const elements = card.body.elements;
+  assert.equal(
+    elements.some((el) => el.tag === "column_set"),
+    false,
+    "picker card should not use horizontal column_set",
+  );
+  assert.equal(
+    elements.some((el) => el.tag === "button"),
+    false,
+    "picker card should not use native button components",
+  );
+
+  const rows = elements.filter((el) => el.tag === "interactive_container");
+  assert.equal(rows.length, 20);
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const item = items[i];
+    const isSelected = item.value === "model-1";
+    assert.equal(row.width, "fill");
+    assert.equal(row.height, "auto");
+    assert.equal(row.has_border, true);
+    assert.equal(row.corner_radius, "6px");
+    assert.equal(row.padding, "8px 12px 8px 12px");
+    assert.equal(row.horizontal_align, "left");
+    assert.equal(row.vertical_align, "center");
+    assert.equal(row.background_style, isSelected ? "blue-50" : "default");
+    assert.equal(row.border_color, isSelected ? "blue-500" : "grey-300");
+    assert.equal(row.elements.length, 1);
+
+    const div = row.elements[0];
+    assert.equal(div.tag, "div");
+    assert.equal(div.text.tag, "plain_text");
+    assert.equal(div.text.content, (isSelected ? "✓ " : "") + item.name);
+    assert.equal(div.text.text_size, "normal");
+    assert.equal(div.text.text_color, isSelected ? "blue" : "default");
+    assert.equal(div.text.text_align, "left");
+
+    assert.deepEqual(row.behaviors[0], {
+      type: "callback",
+      value: {
+        kind: "config",
+        configId: "model",
+        value: item.value,
+      },
+    });
+  }
+
+  const last = elements.at(-1);
+  assert.equal(last.tag, "markdown");
+  assert.match(last.content, /共 23 项，仅显示前 20 项；可输入 \/model <关键词> 筛选。/);
+
+  const effortCard = buildConfigPickerCard({
+    title: "切换思考强度",
+    currentValue: "high",
+    items: [
+      { value: "low", name: "Low" },
+      { value: "high", name: "High" },
+    ],
+    configId: "thought_level",
+  });
+  assert.match(effortCard.body.elements[0].content, /\/effort <值>/);
 });
