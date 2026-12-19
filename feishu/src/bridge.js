@@ -18,6 +18,7 @@ import {
   buildProgressMarkdown,
   buildQuestionCard,
   buildReplyCard,
+  buildSessionAllowCard,
   buildSkillAutoAppliedCard,
   buildSkillDetailCard,
   buildSkillProposalCard,
@@ -99,7 +100,8 @@ export function createFeishuBridge(deps) {
   const dedup = new EventDeduplicator();
   const chatChains = new Map();
   const activeTurns = new Map(); // turnId -> TurnRenderState
-  const approvals = new Map(); // token -> { chatKey, chatId, approval, options, messageId }
+  const approvals = new Map(); // token -> { chatKey, chatId, approval, options, messageId, sessionAllowTriggered }
+  const sessionAllowSessions = new Map(); // chatKey -> { sessionId, enabledAt, autoApprovedCount, noticeMessageId, revokeReason }
   const questions = new Map(); // token -> { chatKey, chatId, question, messageId }
   const pendingReactions = new Map(); // chatKey -> { messageId, reactionId }
   const lastUserPrompts = new Map(); // chatKey -> string
@@ -455,6 +457,234 @@ export function createFeishuBridge(deps) {
     }
   }
 
+  function findAllowOnceOption(options) {
+    return options.find(({ option }) => option.kind === "allow_once");
+  }
+
+  function revokeSessionAllow(chatKey, { expectedSessionId, patchMessageId, reason = "manual" } = {}) {
+    const entry = sessionAllowSessions.get(chatKey);
+    if (!entry || (expectedSessionId && entry.sessionId !== expectedSessionId)) {
+      if (patchMessageId) {
+        void ordered(chatKey, () =>
+          api.patchCard(
+            patchMessageId,
+            buildSessionAllowCard({
+              sessionId: expectedSessionId || "",
+              active: false,
+              autoApprovedCount: 0,
+              reason,
+            }),
+          ),
+        ).catch((error) => log("feishu_session_allow_patch_error", { error: String(error) }));
+      }
+      return false;
+    }
+
+    entry.revokeReason = reason;
+    sessionAllowSessions.delete(chatKey);
+    const targetMsgId = patchMessageId || entry.noticeMessageId;
+    if (targetMsgId) {
+      void ordered(chatKey, () =>
+        api.patchCard(
+          targetMsgId,
+          buildSessionAllowCard({
+            sessionId: entry.sessionId,
+            active: false,
+            autoApprovedCount: entry.autoApprovedCount,
+            reason,
+          }),
+        ),
+      ).catch((error) => log("feishu_session_allow_patch_error", { error: String(error) }));
+    }
+    return true;
+  }
+
+  function getSessionAllowStatus(chatKey) {
+    const entry = sessionAllowSessions.get(chatKey);
+    if (!entry) return null;
+    const activeSessionId = manager.snapshot?.(chatKey)?.state?.activeSessionId;
+    if (activeSessionId && activeSessionId !== entry.sessionId) {
+      revokeSessionAllow(chatKey, { reason: "session_changed" });
+      return null;
+    }
+    return {
+      active: true,
+      sessionId: entry.sessionId,
+      enabledAt: entry.enabledAt,
+      autoApprovedCount: entry.autoApprovedCount,
+    };
+  }
+
+  function sendSessionAllowNoticeCard(chatKey, chatId, entry) {
+    void ordered(chatKey, async () => {
+      if (sessionAllowSessions.get(chatKey) !== entry) return;
+      const msgId = await api.sendCard(
+        chatId,
+        buildSessionAllowCard({ sessionId: entry.sessionId, active: true }),
+      );
+      if (sessionAllowSessions.get(chatKey) === entry) {
+        entry.noticeMessageId = msgId;
+      } else if (msgId) {
+        await api.patchCard(
+          msgId,
+          buildSessionAllowCard({
+            sessionId: entry.sessionId,
+            active: false,
+            autoApprovedCount: entry.autoApprovedCount,
+            reason: entry.revokeReason || "manual",
+          }),
+        );
+      }
+    }).catch((error) => log("feishu_session_allow_notice_error", { error: String(error) }));
+  }
+
+  async function activateSessionAllowForApproval(chatKey, chatId, { token, index, sessionId }) {
+    const record = approvals.get(token);
+    if (record && record.chatKey !== chatKey) {
+      return { ok: false, toastType: "warning", message: "无权操作该审批" };
+    }
+    if (record?.approval?.bgTaskId) {
+      return { ok: false, toastType: "warning", message: "后台任务不支持开启本会话自动放行" };
+    }
+    const allowIndex = record ? findAllowOnceOption(record.options)?.index : Number(index);
+    const targetSessionId = record?.approval?.sessionId || (typeof sessionId === "string" ? sessionId : "");
+    if (!targetSessionId || !Number.isInteger(allowIndex)) {
+      return { ok: false, toastType: "warning", message: "无法开启本会话放行：审批信息不完整" };
+    }
+
+    const prevEntry = sessionAllowSessions.get(chatKey);
+    const alreadyActiveForSameSession = prevEntry?.sessionId === targetSessionId;
+    const createdEntry = alreadyActiveForSameSession
+      ? undefined
+      : {
+          sessionId: targetSessionId,
+          enabledAt: Date.now(),
+          autoApprovedCount: 0,
+          noticeMessageId: undefined,
+          revokeReason: undefined,
+        };
+    if (createdEntry) {
+      sessionAllowSessions.set(chatKey, createdEntry);
+    }
+    if (record) {
+      record.sessionAllowTriggered = true;
+    }
+
+    let ok = false;
+    try {
+      ok = await manager.approve(chatKey, token, allowIndex);
+    } catch (error) {
+      if (record && !record.approval.status) record.sessionAllowTriggered = false;
+      if (createdEntry && sessionAllowSessions.get(chatKey) === createdEntry) {
+        if (prevEntry) sessionAllowSessions.set(chatKey, prevEntry);
+        else sessionAllowSessions.delete(chatKey);
+      }
+      throw error;
+    }
+
+    if (!ok) {
+      if (record && !record.approval.status) record.sessionAllowTriggered = false;
+      if (createdEntry && sessionAllowSessions.get(chatKey) === createdEntry) {
+        if (prevEntry) sessionAllowSessions.set(chatKey, prevEntry);
+        else sessionAllowSessions.delete(chatKey);
+      }
+      return { ok: false, toastType: "warning", message: "该审批已过期或已处理" };
+    }
+
+    if (createdEntry && prevEntry && prevEntry.sessionId !== targetSessionId && prevEntry.noticeMessageId) {
+      prevEntry.revokeReason = "session_changed";
+      void ordered(chatKey, () =>
+        api.patchCard(
+          prevEntry.noticeMessageId,
+          buildSessionAllowCard({
+            sessionId: prevEntry.sessionId,
+            active: false,
+            autoApprovedCount: prevEntry.autoApprovedCount,
+            reason: "session_changed",
+          }),
+        ),
+      ).catch((error) => log("feishu_session_allow_patch_error", { error: String(error) }));
+    }
+
+    const pendingOthers = [...approvals.values()].filter(
+      (entry) =>
+        entry.chatKey === chatKey &&
+        !entry.approval.status &&
+        !entry.approval.bgTaskId &&
+        entry.approval.sessionId === targetSessionId &&
+        entry.approval.token !== token,
+    );
+    for (const entry of pendingOthers) {
+      if (sessionAllowSessions.get(chatKey)?.sessionId !== targetSessionId) break;
+      const opt = findAllowOnceOption(entry.options);
+      if (!opt) continue;
+      entry.sessionAllowTriggered = true;
+      try {
+        const drained = await manager.approve(chatKey, entry.approval.token, opt.index);
+        if (drained) {
+          const current = sessionAllowSessions.get(chatKey);
+          if (current?.sessionId === targetSessionId) {
+            current.autoApprovedCount += 1;
+          }
+        } else if (!entry.approval.status) {
+          entry.sessionAllowTriggered = false;
+        }
+      } catch (error) {
+        if (!entry.approval.status) entry.sessionAllowTriggered = false;
+        log("feishu_session_allow_drain_error", { error: String(error) });
+      }
+    }
+
+    if (createdEntry && sessionAllowSessions.get(chatKey) === createdEntry) {
+      sendSessionAllowNoticeCard(chatKey, chatId, createdEntry);
+    }
+
+    return {
+      ok: true,
+      toastType: "success",
+      message: alreadyActiveForSameSession ? "已批准（本会话自动放行已开启）" : "已批准并开启本会话自动放行",
+    };
+  }
+
+  async function enableSessionAllowFromCommand(chatKey, chatId) {
+    const entries = [...approvals.values()].filter(
+      (entry) => entry.chatKey === chatKey && !entry.approval.status && !entry.approval.bgTaskId,
+    );
+    const target = entries[entries.length - 1];
+    if (target) {
+      return activateSessionAllowForApproval(chatKey, chatId, {
+        token: target.approval.token,
+        index: findAllowOnceOption(target.options)?.index,
+        sessionId: target.approval.sessionId,
+      });
+    }
+    const activeSessionId = manager.snapshot?.(chatKey)?.state?.activeSessionId;
+    if (!activeSessionId) {
+      return { ok: false, message: "当前尚无活跃会话，请先发消息建立会话后再启用。" };
+    }
+    const existing = sessionAllowSessions.get(chatKey);
+    if (existing?.sessionId === activeSessionId) {
+      return { ok: true, alreadyActive: true, message: "当前会话已开启 Session Allow。" };
+    }
+    if (existing) {
+      revokeSessionAllow(chatKey, { reason: "session_changed" });
+    }
+    const entry = {
+      sessionId: activeSessionId,
+      enabledAt: Date.now(),
+      autoApprovedCount: 0,
+      noticeMessageId: undefined,
+      revokeReason: undefined,
+    };
+    sessionAllowSessions.set(chatKey, entry);
+    sendSessionAllowNoticeCard(chatKey, chatId, entry);
+    return {
+      ok: true,
+      proactive: true,
+      message: "已为当前会话开启 Session Allow（自动放行后续前台审批）。",
+    };
+  }
+
   async function approveByIndex(chatKey, index) {
     const entries = [...approvals.values()].filter(
       (entry) => entry.chatKey === chatKey && !entry.approval.status,
@@ -475,6 +705,11 @@ export function createFeishuBridge(deps) {
     sendMarkdown,
     sendOutboundFiles,
     approveByIndex,
+    sessionAllow: {
+      getStatus: getSessionAllowStatus,
+      enableFromCommand: enableSessionAllowFromCommand,
+      revoke: (chatKey, reason) => revokeSessionAllow(chatKey, { reason }),
+    },
     skillProposals,
     autoCurator,
     sendSkillProposalCards,
@@ -534,7 +769,39 @@ export function createFeishuBridge(deps) {
     if (e.kind === "approval") {
       const a = e.approval;
       const options = singleCardOptions(a.request);
-      const record = { chatKey: e.chatKey, chatId, approval: a, options, messageId: undefined };
+      const allowOnce = findAllowOnceOption(options);
+      if (!a.bgTaskId) {
+        const sessionAllow = sessionAllowSessions.get(e.chatKey);
+        if (sessionAllow && sessionAllow.sessionId !== a.sessionId) {
+          revokeSessionAllow(e.chatKey, { reason: "session_changed" });
+        } else if (sessionAllow && sessionAllow.sessionId === a.sessionId && allowOnce) {
+          void Promise.resolve()
+            .then(() => manager.approve(e.chatKey, a.token, allowOnce.index))
+            .then((ok) => {
+              if (ok && sessionAllowSessions.get(e.chatKey) === sessionAllow) {
+                sessionAllow.autoApprovedCount += 1;
+                log("feishu_session_allow_auto_approve", {
+                  chatKey: e.chatKey,
+                  sessionId: a.sessionId,
+                  token: a.token,
+                  count: sessionAllow.autoApprovedCount,
+                });
+              }
+            })
+            .catch((error) => {
+              log("feishu_session_allow_auto_approve_error", { error: String(error) });
+            });
+          return;
+        }
+      }
+      const record = {
+        chatKey: e.chatKey,
+        chatId,
+        approval: a,
+        options,
+        messageId: undefined,
+        sessionAllowTriggered: false,
+      };
       approvals.set(a.token, record);
       void ordered(e.chatKey, async () => {
         if (a.status) return;
@@ -543,7 +810,12 @@ export function createFeishuBridge(deps) {
         if (a.status && record.messageId) {
           await api.patchCard(
             record.messageId,
-            buildApprovalCard({ approval: a, options, locale: manager.locale(e.chatKey) }),
+            buildApprovalCard({
+              approval: a,
+              options,
+              locale: manager.locale(e.chatKey),
+              sessionAllowTriggered: Boolean(record.sessionAllowTriggered),
+            }),
           );
         }
       }).catch((error) => log("feishu_approval_send_error", { error: String(error) }));
@@ -562,11 +834,17 @@ export function createFeishuBridge(deps) {
               approval: record.approval,
               options: record.options,
               locale: manager.locale(e.chatKey),
+              sessionAllowTriggered: Boolean(record.sessionAllowTriggered),
             }),
           );
         }
         approvals.delete(e.approval.token);
       }).catch((error) => log("feishu_approval_patch_error", { error: String(error) }));
+      return;
+    }
+
+    if (e.kind === "chat-deleted") {
+      sessionAllowSessions.delete(e.chatKey);
       return;
     }
 
@@ -922,11 +1200,38 @@ export function createFeishuBridge(deps) {
     const chatKey = chatKeyFromId(chatId);
 
     if (value.kind === "approval") {
+      if (value.action === "session_allow") {
+        const res = await activateSessionAllowForApproval(chatKey, chatId, {
+          token: String(value.token || ""),
+          index: value.index,
+          sessionId: value.sessionId,
+        });
+        return {
+          toast: {
+            type: res.toastType,
+            content: res.message,
+          },
+        };
+      }
       const ok = await manager.approve(chatKey, String(value.token || ""), Number(value.index));
       return {
         toast: {
           type: ok ? "success" : "warning",
           content: ok ? "已提交审批" : "该审批已过期或已处理",
+        },
+      };
+    }
+
+    if (value.kind === "session_allow" && value.action === "revoke") {
+      const revoked = revokeSessionAllow(chatKey, {
+        expectedSessionId: typeof value.sessionId === "string" ? value.sessionId : undefined,
+        patchMessageId: openMessageId,
+        reason: "manual",
+      });
+      return {
+        toast: {
+          type: revoked ? "success" : "info",
+          content: revoked ? "已关闭本会话自动放行，恢复默认审批" : "本会话自动放行已关闭或已失效",
         },
       };
     }
@@ -952,6 +1257,9 @@ export function createFeishuBridge(deps) {
       try {
         await manager.ensureSession(chatKey);
         await manager.setConfig(chatKey, String(value.configId), String(value.value));
+        if (String(value.configId) === "mode") {
+          revokeSessionAllow(chatKey, { reason: "mode_changed" });
+        }
         void api.sendText(chatId, `✅ 已将 ${value.configId} 切换为：${value.value}`).catch(() => {});
         return { toast: { type: "success", content: `已切换为 ${value.value}` } };
       } catch (error) {
@@ -1124,6 +1432,7 @@ export function createFeishuBridge(deps) {
       if (state.timer) clearTimeout(state.timer);
     }
     activeTurns.clear();
+    sessionAllowSessions.clear();
   }
 
   return {

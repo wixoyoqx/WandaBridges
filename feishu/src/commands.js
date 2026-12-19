@@ -46,7 +46,7 @@ const HELP_TEXT = [
   "- `/memory` — 查看长期记忆 `MEMORY.md`",
   "- `/history <关键词>` — 搜索历史归档对话",
   "- `/send <路径> [| 说明]` — 回传本机图片或文件（图片 ≤10MB，文件 ≤30MB）",
-  "- `/approve <序号>` — 文本方式响应待审批请求（卡片按钮的备用方式）",
+  "- `/approve <序号 | session | reset>` — 响应待审批请求，或开启/关闭本会话自动放行",
   "- `/commands` — 查看当前后端支持的原生命令",
   "- `/whoami` — 查看当前飞书 `open_id` 与 `chat_id`",
   "",
@@ -134,6 +134,7 @@ export function createCommandHandler(deps) {
     sendMarkdown,
     sendOutboundFiles,
     approveByIndex,
+    sessionAllow,
     skillProposals,
     autoCurator,
     sendSkillProposalCards,
@@ -210,6 +211,8 @@ export function createCommandHandler(deps) {
             : "空闲";
           const queue = manager.listQueue(chatKey);
           const bg = manager.listBackgroundTasks(chatKey);
+          const sa = sessionAllow?.getStatus?.(chatKey);
+          const saText = sa?.active ? `（⚡ Session Allow 已开启，已自动放行 ${sa.autoApprovedCount} 次）` : "";
 
           const lines = [
             `- **Wanda 版本**: \`${backend.wandaVersion}\``,
@@ -217,7 +220,7 @@ export function createCommandHandler(deps) {
             `- **飞书长连接**: \`${ws?.state ?? "unknown"}\``,
             `- **会话状态**: \`${snap.sessionStatus}\` ${snap.state.activeSessionId ? `(\`${snap.state.activeSessionId.slice(0, 12)}\`)` : ""}`,
             `- **当前任务**: ${taskText}`,
-            `- **模型 / 思考 / 模式**: \`${model}\` / \`${effort}\` / \`${mode}\``,
+            `- **模型 / 思考 / 模式**: \`${model}\` / \`${effort}\` / \`${mode}\`${saText}`,
             `- **工作目录**: \`${cwd}\``,
             `- **上下文占用**: ${ctxText}`,
             `- **队列 / 后台任务**: ${queue.items.length} 条队列${queue.paused ? "（已暂停）" : ""} / ${bg.length} 个后台任务`,
@@ -235,6 +238,7 @@ export function createCommandHandler(deps) {
           }
           const pathArg = parts.join(" ").trim() || undefined;
           await manager.newSession(chatKey, pathArg, force);
+          sessionAllow?.revoke?.(chatKey, "session_changed");
           const snap = manager.snapshot(chatKey);
           await replyCard(
             chatId,
@@ -280,6 +284,9 @@ export function createCommandHandler(deps) {
                 : [];
             if (partial.length === 1) {
               await manager.setConfig(chatKey, configId, partial[0].value);
+              if (configId === "mode") {
+                sessionAllow?.revoke?.(chatKey, "mode_changed");
+              }
               await api.sendText(chatId, `✅ 已将 ${cmd.name} 切换为：${partial[0].value}`);
               return true;
             }
@@ -352,6 +359,7 @@ export function createCommandHandler(deps) {
           }
           const session = await manager.resolveSession(chatKey, cmd.arg, cachedSessions.get(chatKey));
           await manager.resumeSession(chatKey, session);
+          sessionAllow?.revoke?.(chatKey, "session_changed");
           await api.sendText(chatId, `✅ 已恢复会话：${session.title || session.sessionId}`);
           return true;
         }
@@ -744,9 +752,36 @@ export function createCommandHandler(deps) {
         }
 
         case "approve": {
+          const arg = cmd.arg.trim().toLowerCase();
+          if (arg === "session" || arg === "allow-session" || arg === "s") {
+            const res = await sessionAllow?.enableFromCommand?.(chatKey, chatId);
+            await api.sendText(
+              chatId,
+              res?.ok ? `✅ ${res.message}` : (res?.message || "无法开启本会话自动放行。"),
+            );
+            return true;
+          }
+          if (arg === "reset" || arg === "off" || arg === "revoke") {
+            const revoked = sessionAllow?.revoke?.(chatKey, "manual");
+            await api.sendText(
+              chatId,
+              revoked ? "✅ 已关闭本会话自动放行，恢复默认审批。" : "当前会话未开启 Session Allow。",
+            );
+            return true;
+          }
+          if (arg === "status") {
+            const sa = sessionAllow?.getStatus?.(chatKey);
+            await api.sendText(
+              chatId,
+              sa?.active
+                ? `⚡ 当前会话 \`${String(sa.sessionId).slice(0, 12)}\` 已开启 Session Allow，已自动放行 ${sa.autoApprovedCount} 次。`
+                : "当前会话未开启 Session Allow。",
+            );
+            return true;
+          }
           const idx = Number(cmd.arg);
           if (!Number.isInteger(idx) || idx < 1) {
-            await api.sendText(chatId, "用法：`/approve <选项序号>`（从 1 开始）");
+            await api.sendText(chatId, "用法：`/approve <选项序号 | session | reset | status>`（序号从 1 开始）");
             return true;
           }
           const handled = await approveByIndex(chatKey, idx - 1);

@@ -185,7 +185,40 @@ export function buildReplyCard({ markdown, title, template, footer }) {
   return card;
 }
 
-function statusLabel(status, kind) {
+function isRejectText(text) {
+  return /reject|deny|cancel|拒绝|取消/i.test(String(text || ""));
+}
+
+function isApprovedStatus(status) {
+  if (status === "approved") return true;
+  if (status && typeof status === "object" && status.code === "selected") {
+    return !isRejectText(status.value);
+  }
+  return false;
+}
+
+function statusLabel(status, kind, locale = "zh") {
+  if (status && typeof status === "object") {
+    const code = status.code;
+    if (code === "selected") {
+      const val = redact(String(status.value || ""), locale).trim();
+      if (kind === "approval") {
+        if (isRejectText(val)) return val ? `❌ 已选择：${val}` : "❌ 已拒绝";
+        return val ? `✅ 已选择：${val}` : "✅ 已批准";
+      }
+      return val ? `✅ 已选择：${val}` : "✅ 已提交";
+    }
+    const objMap = {
+      cancelled: "🚫 已取消",
+      questionCancelled: "🚫 已取消",
+      reset: kind === "approval" ? "🔄 会话已重置，审批已失效" : "🔄 会话已重置，提问已失效",
+      ended: kind === "approval" ? "⌛ 任务已结束，审批已失效" : "⌛ 任务已结束，提问已失效",
+      closed: "🚫 会话已关闭",
+      submitted: "✅ 已提交",
+      textSubmitted: "✅ 已提交文本回答",
+    };
+    return objMap[code] ?? `状态：${code || "已处理"}`;
+  }
   const map = {
     approved: "✅ 已批准",
     denied: "❌ 已拒绝",
@@ -195,13 +228,19 @@ function statusLabel(status, kind) {
     superseded: "🔄 已替换",
     completed: "✅ 已完成",
   };
-  return map[status] ?? (kind === "approval" ? `状态：${status}` : `状态：${status}`);
+  return map[status] ?? `状态：${status}`;
 }
 
 /**
  * Feishu Card JSON 2.0 for Wanda tool permission approvals.
  */
-export function buildApprovalCard({ approval, options, locale = "zh" }) {
+export function buildApprovalCard({
+  approval,
+  options,
+  locale = "zh",
+  allowSession,
+  sessionAllowTriggered = false,
+}) {
   const bodyLines = [];
   if (approval.bgTaskId) {
     bodyLines.push(`**后台任务**：\`${approval.bgTaskId}\``);
@@ -217,17 +256,22 @@ export function buildApprovalCard({ approval, options, locale = "zh" }) {
   ];
 
   if (approval.status) {
+    const approved = isApprovedStatus(approval.status);
+    const suffix = sessionAllowTriggered && approved ? "（⚡ 已开启本会话自动放行）" : "";
     elements.push({ tag: "hr" });
     elements.push({
       tag: "markdown",
-      content: `**${statusLabel(approval.status, "approval")}**`,
+      content: `**${statusLabel(approval.status, "approval", locale)}${suffix}**`,
     });
   } else {
-    const columns = options.map(({ option, index }) => {
+    const allowOnceEntry = options.find(({ option }) => option.kind === "allow_once");
+    const canSessionAllow = !approval.bgTaskId && Boolean(allowOnceEntry) && (allowSession ?? Boolean(approval.sessionId));
+    const columns = [];
+    for (const { option, index } of options) {
       const label = redact(option.name, locale).slice(0, 60) || `选项 ${index + 1}`;
-      const isReject = /reject|deny|cancel|拒绝|取消/i.test(option.kind || option.name);
+      const isReject = isRejectText(option.kind || option.name);
       const isAllowOnce = /allow_once|allow/i.test(option.kind || "") && !/always/i.test(option.kind || "");
-      return {
+      columns.push({
         tag: "column",
         width: "auto",
         elements: [
@@ -247,8 +291,33 @@ export function buildApprovalCard({ approval, options, locale = "zh" }) {
             ],
           },
         ],
-      };
-    });
+      });
+      if (canSessionAllow && option.kind === "allow_once" && index === allowOnceEntry.index) {
+        columns.push({
+          tag: "column",
+          width: "auto",
+          elements: [
+            {
+              tag: "button",
+              text: { tag: "plain_text", content: "Session Allow" },
+              type: "default",
+              behaviors: [
+                {
+                  type: "callback",
+                  value: {
+                    kind: "approval",
+                    action: "session_allow",
+                    token: approval.token,
+                    index: allowOnceEntry.index,
+                    sessionId: approval.sessionId || "",
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }
+    }
 
     elements.push({
       tag: "column_set",
@@ -258,7 +327,9 @@ export function buildApprovalCard({ approval, options, locale = "zh" }) {
     });
     elements.push({
       tag: "markdown",
-      content: `<font color='grey'>也可以发送 /approve 1..${options.length} 进行文本审批</font>`,
+      content: canSessionAllow
+        ? `<font color='grey'>也可以发送 /approve 1..${options.length} 或 /approve session 进行文本审批</font>`
+        : `<font color='grey'>也可以发送 /approve 1..${options.length} 进行文本审批</font>`,
     });
   }
 
@@ -274,10 +345,101 @@ export function buildApprovalCard({ approval, options, locale = "zh" }) {
         content: approval.status ? "权限审批（已处理）" : "🔐 权限审批请求",
       },
       template: approval.status
-        ? approval.status === "approved"
+        ? isApprovedStatus(approval.status)
           ? "green"
           : "grey"
         : "orange",
+    },
+    body: { elements },
+  };
+}
+
+/**
+ * Feishu Card JSON 2.0 announcing or revoking per-session auto-approval (Session Allow).
+ */
+export function buildSessionAllowCard({
+  sessionId,
+  active = true,
+  autoApprovedCount = 0,
+  reason = "manual",
+}) {
+  const shortSid = String(sessionId || "").slice(0, 12) || "当前会话";
+  const elements = [];
+
+  if (active) {
+    elements.push({
+      tag: "markdown",
+      content: [
+        `当前会话 \`${shortSid}\` 已开启自动放行，后续前台权限审批请求将自动通过，不再弹窗。`,
+        "",
+        "- 仅保存在内存中：执行 `/new`、`/resume`、切换 `/mode` 或重启服务后自动失效",
+        "- 不影响 `/bg` 后台独立任务",
+      ].join("\n"),
+    });
+    elements.push({
+      tag: "column_set",
+      flex_mode: "flow",
+      horizontal_spacing: "8px",
+      columns: [
+        {
+          tag: "column",
+          width: "auto",
+          elements: [
+            {
+              tag: "button",
+              text: { tag: "plain_text", content: "撤销 Session Allow" },
+              type: "danger",
+              behaviors: [
+                {
+                  type: "callback",
+                  value: {
+                    kind: "session_allow",
+                    action: "revoke",
+                    sessionId: String(sessionId || ""),
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    elements.push({
+      tag: "markdown",
+      content: "<font color='grey'>也可随时发送 /approve reset 关闭，或发 /status 查看状态</font>",
+    });
+  } else {
+    const reasonTextMap = {
+      manual: "已手动关闭本会话自动放行，恢复默认权限审批。",
+      session_changed: "已切换会话，原会话的自动放行已自动失效。",
+      mode_changed: "已切换权限模式，本会话自动放行已自动失效。",
+    };
+    const lines = [
+      reasonTextMap[reason] ?? reasonTextMap.manual,
+      "",
+      `- 会话：\`${shortSid}\``,
+    ];
+    if (autoApprovedCount > 0) {
+      lines.push(`- 期间累计自动放行：\`${autoApprovedCount}\` 次`);
+    }
+    elements.push({
+      tag: "markdown",
+      content: lines.join("\n"),
+    });
+  }
+
+  return {
+    schema: "2.0",
+    config: {
+      wide_screen_mode: true,
+      update_multi: true,
+    },
+    header: {
+      title: {
+        tag: "plain_text",
+        content: active ? "⚡ 本会话自动放行已开启" : "🔒 本会话自动放行已关闭",
+      },
+      template: active ? "wathet" : "grey",
     },
     body: { elements },
   };
@@ -299,7 +461,7 @@ export function buildQuestionCard({ question, locale = "zh" }) {
     elements.push({ tag: "hr" });
     elements.push({
       tag: "markdown",
-      content: `**${statusLabel(question.status, "question")}**`,
+      content: `**${statusLabel(question.status, "question", locale)}**`,
     });
   } else {
     const form = question.form;

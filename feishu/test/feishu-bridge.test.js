@@ -9,7 +9,13 @@ import {
   parseQuotedMessageItems,
 } from "../src/message-parser.js";
 import { FEISHU_MAX_IMAGE_BYTES, FeishuApi } from "../src/feishu-api.js";
-import { buildApprovalCard, buildQuestionCard, buildReplyCard, splitMarkdown } from "../src/cards.js";
+import {
+  buildApprovalCard,
+  buildQuestionCard,
+  buildReplyCard,
+  buildSessionAllowCard,
+  splitMarkdown,
+} from "../src/cards.js";
 import { createFeishuBridge } from "../src/bridge.js";
 import {
   FEISHU_ACCOUNTS_DOMAIN,
@@ -848,6 +854,396 @@ test("bridge downloads quoted images, handles interactive card fallback/234043, 
   assert.equal(submittedBatches[2].batch.images[0].data.byteLength, 8 * 1024 * 1024);
   assert.equal(submittedBatches[2].batch.images[1].data.byteLength, 1024 * 1024);
   assert.ok(sentTexts.some((t) => t.text.includes("引用图片下载失败")));
+
+  bridge.dispose();
+});
+
+test("buildApprovalCard and buildSessionAllowCard handle Session Allow and CardStatus objects", () => {
+  const options = [
+    { option: { optionId: "allow", name: "Allow once", kind: "allow_once" }, index: 0 },
+    { option: { optionId: "deny", name: "Reject", kind: "reject_once" }, index: 1 },
+  ];
+
+  // Foreground approval renders Allow | Session Allow | Reject in order
+  const fgCard = buildApprovalCard({
+    approval: { token: "tok_fg", sessionId: "sess_abcdef123456", text: "systemctl status foo" },
+    options,
+  });
+  const fgCols = fgCard.body.elements.find((e) => e.tag === "column_set").columns;
+  assert.equal(fgCols.length, 3);
+  assert.equal(fgCols[0].elements[0].text.content, "Allow once");
+  assert.equal(fgCols[1].elements[0].text.content, "Session Allow");
+  assert.deepEqual(fgCols[1].elements[0].behaviors[0].value, {
+    kind: "approval",
+    action: "session_allow",
+    token: "tok_fg",
+    index: 0,
+    sessionId: "sess_abcdef123456",
+  });
+  assert.equal(fgCols[2].elements[0].text.content, "Reject");
+  assert.match(fgCard.body.elements.at(-1).content, /\/approve session/);
+
+  // Background approval omits Session Allow
+  const bgCard = buildApprovalCard({
+    approval: { token: "tok_bg", sessionId: "sess_bg_123456", bgTaskId: "bg_1", text: "Run bg" },
+    options,
+  });
+  const bgCols = bgCard.body.elements.find((e) => e.tag === "column_set").columns;
+  assert.equal(bgCols.length, 2);
+  assert.doesNotMatch(bgCard.body.elements.at(-1).content, /\/approve session/);
+
+  // CardStatus object: selected allow
+  const selectedAllowCard = buildApprovalCard({
+    approval: {
+      token: "tok_ok",
+      text: "cmd",
+      status: { code: "selected", value: "Allow once" },
+    },
+    options,
+    sessionAllowTriggered: true,
+  });
+  assert.equal(selectedAllowCard.header.template, "green");
+  const allowText = selectedAllowCard.body.elements.at(-1).content;
+  assert.doesNotMatch(allowText, /\[object Object\]/);
+  assert.match(allowText, /✅ 已选择：Allow once/);
+  assert.match(allowText, /已开启本会话自动放行/);
+
+  // CardStatus object: selected reject
+  const selectedRejectCard = buildApprovalCard({
+    approval: {
+      token: "tok_no",
+      text: "cmd",
+      status: { code: "selected", value: "Reject" },
+    },
+    options,
+  });
+  assert.equal(selectedRejectCard.header.template, "grey");
+  assert.match(selectedRejectCard.body.elements.at(-1).content, /❌ 已选择：Reject/);
+
+  // CardStatus object: cancelled
+  const cancelledCard = buildApprovalCard({
+    approval: {
+      token: "tok_cancel",
+      text: "cmd",
+      status: { code: "cancelled" },
+    },
+    options,
+  });
+  assert.equal(cancelledCard.header.template, "grey");
+  assert.match(cancelledCard.body.elements.at(-1).content, /🚫 已取消/);
+
+  // Question card with CardStatus object
+  const qDoneCard = buildQuestionCard({
+    question: {
+      token: "q_done",
+      text: "Pick one",
+      status: { code: "selected", value: "Option A" },
+      form: { kind: "single", field: "f", options: [] },
+    },
+  });
+  assert.match(qDoneCard.body.elements.at(-1).content, /✅ 已选择：Option A/);
+
+  // Session Allow notice card (active & inactive)
+  const activeNotice = buildSessionAllowCard({ sessionId: "sess_abcdef123456", active: true });
+  assert.equal(activeNotice.header.template, "wathet");
+  const revokeBtn = activeNotice.body.elements.find((e) => e.tag === "column_set").columns[0].elements[0];
+  assert.equal(revokeBtn.text.content, "撤销 Session Allow");
+  assert.deepEqual(revokeBtn.behaviors[0].value, {
+    kind: "session_allow",
+    action: "revoke",
+    sessionId: "sess_abcdef123456",
+  });
+
+  const inactiveNotice = buildSessionAllowCard({
+    sessionId: "sess_abcdef123456",
+    active: false,
+    autoApprovedCount: 3,
+    reason: "mode_changed",
+  });
+  assert.equal(inactiveNotice.header.template, "grey");
+  assert.equal(inactiveNotice.body.elements.some((e) => e.tag === "column_set"), false);
+  assert.match(inactiveNotice.body.elements[0].content, /切换权限模式/);
+  assert.match(inactiveNotice.body.elements[0].content, /3/);
+});
+
+test("bridge supports Session Allow lifecycle, bg isolation, rollback on expired, and invalidation", async () => {
+  const sentCards = [];
+  const patchedCards = [];
+  const sentTexts = [];
+  const approvedCalls = [];
+  let listener;
+  let activeSessionId = "sess_alpha_123456";
+  let approveImpl = async (_chatKey, _token, _index) => true;
+
+  const fakeApi = {
+    async sendCard(chatId, card) {
+      const id = `om_card_${sentCards.length + 1}`;
+      sentCards.push({ id, chatId, card });
+      return id;
+    },
+    async patchCard(messageId, card) {
+      patchedCards.push({ messageId, card });
+    },
+    async sendText(chatId, text) {
+      sentTexts.push({ chatId, text });
+      return `om_txt_${sentTexts.length}`;
+    },
+    async sendImage() { return "om_img_1"; },
+    async sendFile() { return "om_file_1"; },
+    async addReaction() { return "react_1"; },
+    async deleteReaction() {},
+    async getMessageSnippet() { return undefined; },
+  };
+
+  const makeApprovalEvent = (token, sessionId, extra = {}) => ({
+    kind: "approval",
+    chatKey: "feishu:oc_chat_1",
+    approval: {
+      token,
+      sessionId,
+      text: `run ${token}`,
+      request: {
+        rpcId: token,
+        sessionId,
+        toolCall: { title: "run_command" },
+        options: [
+          { optionId: "allow", name: "Allow once", kind: "allow_once" },
+          { optionId: "deny", name: "Reject", kind: "reject_once" },
+        ],
+      },
+      ...extra,
+    },
+  });
+
+  const fakeManager = {
+    onEvent(fn) {
+      listener = fn;
+      return () => { listener = undefined; };
+    },
+    locale: () => "zh",
+    footerEnabled: () => true,
+    outboundBaseCwd: () => "/tmp",
+    hasPendingTextQuestion: () => false,
+    backendKind: () => "agy",
+    listQueue: () => ({ items: [], paused: false }),
+    listBackgroundTasks: () => [],
+    ensureSession: async () => {},
+    setConfig: async () => {},
+    newSession: async () => { activeSessionId = "sess_new_999999"; },
+    resolveSession: async (_chatKey, query) => ({ sessionId: query, title: query }),
+    resumeSession: async (_chatKey, session) => { activeSessionId = session.sessionId; },
+    snapshot: () => ({
+      state: { defaultCwd: "/root/.wanda/workspace", activeSessionId },
+      options: [{ id: "mode", currentValue: "default", options: [{ value: "default", name: "default" }, { value: "auto", name: "auto" }] }],
+      sessionStatus: "running",
+      contextUsage: { used: 100, size: 1000 },
+      turn: undefined,
+    }),
+    async approve(chatKey, token, index) {
+      approvedCalls.push({ chatKey, token, index });
+      const ok = await approveImpl(chatKey, token, index);
+      if (ok && listener) {
+        listener({
+          kind: "approval-end",
+          chatKey,
+          approval: {
+            token,
+            sessionId: activeSessionId,
+            text: `run ${token}`,
+            status: { code: "selected", value: index === 0 ? "Allow once" : "Reject" },
+          },
+        });
+      }
+      return ok;
+    },
+  };
+
+  const bridge = createFeishuBridge({
+    config: {
+      core: { defaultCwd: "/root/.wanda/workspace" },
+      feishu: {
+        allowedOpenIds: new Set(["ou_allowed_12345678"]),
+        allowGroup: false,
+        replyWithOpenIdHint: true,
+        streamThrottleMs: 300,
+        maxInboundBytes: 1024 * 1024,
+        enableReactions: false,
+      },
+    },
+    manager: fakeManager,
+    api: fakeApi,
+    getBackendInfo: () => ({ wandaVersion: "2.4.0", version: "1.6.0", pid: 100, connected: true }),
+    getWsStatus: () => ({ state: "connected" }),
+  });
+
+  const sendMsg = (id, text) => bridge.handleMessageEvent({
+    event_id: id,
+    sender: { sender_type: "user", sender_id: { open_id: "ou_allowed_12345678" } },
+    message: {
+      message_id: `om_${id}`,
+      chat_id: "oc_chat_1",
+      chat_type: "p2p",
+      message_type: "text",
+      content: JSON.stringify({ text }),
+    },
+  });
+
+  const flush = () => new Promise((r) => setTimeout(r, 25));
+
+  // 1. Expired approval click rolls back without enabling Session Allow or sending notice card
+  listener(makeApprovalEvent("tok_exp", activeSessionId));
+  await flush();
+  assert.equal(sentCards.length, 1);
+  approveImpl = async () => false;
+  const expToast = await bridge.handleCardAction({
+    operator: { open_id: "ou_allowed_12345678" },
+    context: { open_chat_id: "oc_chat_1", open_message_id: sentCards[0].id },
+    action: {
+      value: { kind: "approval", action: "session_allow", token: "tok_exp", index: 0, sessionId: activeSessionId },
+    },
+  });
+  assert.equal(expToast.toast.type, "warning");
+  await flush();
+  assert.equal(sentCards.length, 1, "must not send notice card when approval expired");
+  listener({
+    kind: "approval-end",
+    chatKey: "feishu:oc_chat_1",
+    approval: {
+      token: "tok_exp",
+      sessionId: activeSessionId,
+      text: "run tok_exp",
+      status: { code: "ended" },
+    },
+  });
+  await flush();
+
+  // 2. Two concurrent foreground approvals; clicking Session Allow approves both & sends 1 notice card
+  approveImpl = async () => true;
+  approvedCalls.length = 0;
+  listener(makeApprovalEvent("tok_1", activeSessionId));
+  listener(makeApprovalEvent("tok_2", activeSessionId));
+  await flush();
+  assert.equal(sentCards.length, 3);
+  const activateToast = await bridge.handleCardAction({
+    operator: { open_id: "ou_allowed_12345678" },
+    context: { open_chat_id: "oc_chat_1", open_message_id: sentCards[1].id },
+    action: {
+      value: { kind: "approval", action: "session_allow", token: "tok_1", index: 0, sessionId: activeSessionId },
+    },
+  });
+  assert.equal(activateToast.toast.type, "success");
+  await flush();
+  assert.deepEqual(
+    approvedCalls.map((c) => c.token),
+    ["tok_1", "tok_2"],
+    "must approve current and queued foreground approval",
+  );
+  const noticeCardEntry = sentCards.find((c) => c.card.header.title.content.includes("已开启"));
+  assert.ok(noticeCardEntry, "must send Session Allow notice card");
+  const patchedTok1 = patchedCards.find((p) => p.messageId === sentCards[1].id);
+  assert.ok(patchedTok1);
+  assert.match(patchedTok1.card.body.elements.at(-1).content, /已开启本会话自动放行/);
+
+  // 3. Subsequent foreground approval is silently auto-approved (no new approval card)
+  const cardsBeforeAuto = sentCards.length;
+  listener(makeApprovalEvent("tok_3", activeSessionId));
+  await flush();
+  assert.equal(sentCards.length, cardsBeforeAuto, "subsequent foreground approval must not send card");
+  assert.equal(approvedCalls.at(-1).token, "tok_3");
+
+  // 4. Background approval is NOT auto-approved and omits Session Allow button
+  listener(makeApprovalEvent("tok_bg", "sess_bg_isolated", { bgTaskId: "bg_42" }));
+  await flush();
+  assert.equal(sentCards.length, cardsBeforeAuto + 1);
+  const bgCardCols = sentCards.at(-1).card.body.elements.find((e) => e.tag === "column_set").columns;
+  assert.equal(bgCardCols.length, 2);
+  assert.ok(approvedCalls.every((c) => c.token !== "tok_bg"));
+
+  // 5. /status reports Session Allow active and count (tok_2 drained + tok_3 auto = 2)
+  sendMsg("ev_status", "/status");
+  await flush();
+  const statusCard = sentCards.find((c) => c.card.header.title.content === "Wanda 运行状态");
+  assert.ok(statusCard);
+  assert.match(statusCard.card.body.elements[0].content, /Session Allow 已开启，已自动放行 2 次/);
+
+  // 6. Revoke button patches notice card and re-enables approval cards
+  const revokeToast = await bridge.handleCardAction({
+    operator: { open_id: "ou_allowed_12345678" },
+    context: { open_chat_id: "oc_chat_1", open_message_id: noticeCardEntry.id },
+    action: {
+      value: { kind: "session_allow", action: "revoke", sessionId: activeSessionId },
+    },
+  });
+  assert.equal(revokeToast.toast.type, "success");
+  await flush();
+  const revokedPatch = patchedCards.find((p) => p.messageId === noticeCardEntry.id);
+  assert.ok(revokedPatch);
+  assert.equal(revokedPatch.card.header.template, "grey");
+  assert.match(revokedPatch.card.body.elements[0].content, /2/);
+
+  const cardsAfterRevoke = sentCards.length;
+  listener(makeApprovalEvent("tok_4", activeSessionId));
+  await flush();
+  assert.equal(sentCards.length, cardsAfterRevoke + 1, "after revoke, approval must pop a card again");
+
+  // 7. /approve session with pending approval enables it; mode config card invalidates it
+  sendMsg("ev_approve_session_1", "/approve session");
+  await flush();
+  assert.ok(sentTexts.some((t) => t.text.includes("已批准并开启本会话自动放行")));
+  await bridge.handleCardAction({
+    operator: { open_id: "ou_allowed_12345678" },
+    context: { open_chat_id: "oc_chat_1" },
+    action: { value: { kind: "config", configId: "mode", value: "default" } },
+  });
+  await flush();
+  const cardsAfterMode = sentCards.length;
+  listener(makeApprovalEvent("tok_5", activeSessionId));
+  await flush();
+  assert.equal(sentCards.length, cardsAfterMode + 1, "mode switch must invalidate Session Allow");
+
+  // 8. Proactive /approve session (no pending approval) + /approve reset
+  // First clear tok_5 by approving it directly
+  await bridge.handleCardAction({
+    operator: { open_id: "ou_allowed_12345678" },
+    context: { open_chat_id: "oc_chat_1" },
+    action: { value: { kind: "approval", token: "tok_5", index: 0 } },
+  });
+  await flush();
+  sentTexts.length = 0;
+  sendMsg("ev_proactive", "/approve session");
+  await flush();
+  assert.ok(sentTexts.some((t) => t.text.includes("已为当前会话开启 Session Allow")));
+  sendMsg("ev_reset", "/approve reset");
+  await flush();
+  assert.ok(sentTexts.some((t) => t.text.includes("已关闭本会话自动放行")));
+
+  // 9. New sessionId on approval event auto-revokes prior session's Session Allow
+  sendMsg("ev_proactive_2", "/approve session");
+  await flush();
+  const cardsBeforeRotate = sentCards.length;
+  listener(makeApprovalEvent("tok_rot", "sess_rotated_888888"));
+  await flush();
+  assert.equal(sentCards.length, cardsBeforeRotate + 1, "new sessionId must revoke old Session Allow");
+
+  // 10. /new and /resume invalidate Session Allow
+  activeSessionId = "sess_rotated_888888";
+  sendMsg("ev_proactive_3", "/approve session");
+  await flush();
+  sendMsg("ev_new", "/new");
+  await flush();
+  const cardsAfterNew = sentCards.length;
+  listener(makeApprovalEvent("tok_after_new", activeSessionId));
+  await flush();
+  assert.equal(sentCards.length, cardsAfterNew + 1, "/new must invalidate Session Allow");
+
+  sendMsg("ev_proactive_4", "/approve session");
+  await flush();
+  sendMsg("ev_resume", "/resume sess_resumed_777777");
+  await flush();
+  const cardsAfterResume = sentCards.length;
+  listener(makeApprovalEvent("tok_after_resume", activeSessionId));
+  await flush();
+  assert.equal(sentCards.length, cardsAfterResume + 1, "/resume must invalidate Session Allow");
 
   bridge.dispose();
 });
