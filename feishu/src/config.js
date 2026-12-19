@@ -89,6 +89,16 @@ export function loadFeishuConfig(env = process.env, home = homedir(), options = 
   const maxInboundBytes = parsePositiveInt(env.FEISHU_MAX_INBOUND_MB, 20, 1, 50, "FEISHU_MAX_INBOUND_MB") * 1024 * 1024;
   const enableReactions = parseBool(env.FEISHU_ENABLE_REACTIONS, true);
 
+  const autoSkillEnabled = parseBool(env.FEISHU_AUTO_SKILL_ENABLED, true);
+  const autoSkillModeRaw = String(env.FEISHU_AUTO_SKILL_MODE ?? "propose").trim().toLowerCase();
+  if (autoSkillModeRaw !== "propose" && autoSkillModeRaw !== "auto_md") {
+    throw new Error("FEISHU_AUTO_SKILL_MODE 仅支持 propose 或 auto_md");
+  }
+  const autoSkillMinTools = parsePositiveInt(env.FEISHU_AUTO_SKILL_MIN_TOOLS, 5, 1, 50, "FEISHU_AUTO_SKILL_MIN_TOOLS");
+  const autoSkillCooldownSec = parsePositiveInt(env.FEISHU_AUTO_SKILL_COOLDOWN_SEC, 180, 0, 86400, "FEISHU_AUTO_SKILL_COOLDOWN_SEC");
+  const autoSkillModel = String(env.FEISHU_AUTO_SKILL_MODEL ?? "gemini-4-hydrogen-medium").trim() || "gemini-4-hydrogen-medium";
+  const autoSkillTimeoutMs = parsePositiveInt(env.FEISHU_AUTO_SKILL_TIMEOUT_SEC, 90, 15, 300, "FEISHU_AUTO_SKILL_TIMEOUT_SEC") * 1000;
+
   // Default STATE_FILE to ~/.wanda/feishu/state/state.json so it never collides with Telegram Wanda.
   const coreEnv = {
     ...env,
@@ -110,6 +120,14 @@ export function loadFeishuConfig(env = process.env, home = homedir(), options = 
       streamThrottleMs,
       maxInboundBytes,
       enableReactions,
+      autoSkill: {
+        enabled: autoSkillEnabled,
+        mode: autoSkillModeRaw,
+        minTools: autoSkillMinTools,
+        cooldownSec: autoSkillCooldownSec,
+        model: autoSkillModel,
+        timeoutMs: autoSkillTimeoutMs,
+      },
     },
   };
 }

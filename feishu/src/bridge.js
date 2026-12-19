@@ -1,25 +1,35 @@
 import {
   CORE_UPLOAD_DIR_NAME,
+  SkillProposalService,
   extractOutboundFiles,
   extractSkillProposalDirectives,
   formatUiError,
+  listBotSkills,
   log,
+  readBotSkill,
   redact,
   redactSecrets,
   singleCardOptions,
   turnText,
 } from "./wanda-core.js";
+import { createAutoCurator, isAutoSkillMode, triggerReasonLabel } from "./auto-curator.js";
 import {
   buildApprovalCard,
   buildProgressMarkdown,
   buildQuestionCard,
   buildReplyCard,
+  buildSkillAutoAppliedCard,
+  buildSkillDetailCard,
+  buildSkillProposalCard,
+  buildSkillProposalsListCard,
+  buildSkillsListCard,
   formatFooter,
   splitMarkdown,
 } from "./cards.js";
 import { createCommandHandler } from "./commands.js";
 import { FEISHU_MAX_IMAGE_BYTES } from "./feishu-api.js";
 import { EventDeduplicator, parseFeishuMessageEvent } from "./message-parser.js";
+import { collectProposalWarnings } from "./skill-curator-mcp.js";
 
 function isFeishuCardResourceRestrictedError(error) {
   if (!error) return false;
@@ -78,20 +88,47 @@ export const FEISHU_CHANNEL_INSTRUCTIONS = {
     "The bridge removes directive lines from visible text and sends the files directly to Feishu: PNG/JPEG/WebP/GIF up to 10 MB as image messages, otherwise as file messages up to 30 MB per file (max 10 files per turn).",
     "Each directive must occupy its own line outside fenced code blocks (``` or ~~~), not a Markdown link. Use absolute paths, ~/... or paths relative to the current session working directory, never file:// URLs.",
     "Send only final artifacts the user requested to view or receive. Never send intermediate drafts, logs, unrequested scripts, or sensitive/credential files.",
+    "Skill Curator MCP (`skill-curator`): prefer `skill_list`, `skill_read`, `skill_search`, `skill_propose`, `skill_proposals`, and `skill_history` over raw shell commands to inspect, search, or propose skills. After `skill_propose` succeeds, output its returned `[[skill-proposal: <id>]]` line outside code fences so Feishu renders a one-click approval card. Use `skill_read` to read newly created or updated skills immediately without waiting for `/new`.",
+    "Browser MCP (`browser`): headless Chromium is available via `browser_*` tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_take_screenshot`, etc.). When saving screenshots to share with the user, save them under `.wanda-browser/<filename>.png` and return them using `[[send-file: .wanda-browser/<filename>.png | optional caption]]`.",
   ].join("\n"),
   includeCron: false,
 };
 
 export function createFeishuBridge(deps) {
-  const { config, manager, api, getBackendInfo, getWsStatus } = deps;
+  const { config, manager, api, getBackendInfo, getWsStatus, childEnv } = deps;
   const dedup = new EventDeduplicator();
   const chatChains = new Map();
   const activeTurns = new Map(); // turnId -> TurnRenderState
   const approvals = new Map(); // token -> { chatKey, chatId, approval, options, messageId }
   const questions = new Map(); // token -> { chatKey, chatId, question, messageId }
   const pendingReactions = new Map(); // chatKey -> { messageId, reactionId }
+  const lastUserPrompts = new Map(); // chatKey -> string
+  const pendingSkillCommands = new Set(); // chatKey
   const warnedUnauthorized = new Set();
   let disposed = false;
+
+  const getSkillOptions = () => {
+    if (typeof manager.memoryOptions === "function") return manager.memoryOptions();
+    return {
+      defaultCwd: config.core.defaultCwd,
+      allowedRoots: config.core.allowedCwdRoots ?? [config.core.defaultCwd],
+      stateFile: config.core.stateFile,
+    };
+  };
+
+  const skillProposals = deps.skillProposals ?? (
+    config?.core?.stateFile ? new SkillProposalService(getSkillOptions()) : undefined
+  );
+  const autoCurator = deps.autoCurator ?? (
+    skillProposals
+      ? createAutoCurator({
+          config,
+          childEnv: childEnv ?? process.env,
+          skillProposals,
+          memoryOptions: getSkillOptions,
+        })
+      : undefined
+  );
 
   const chatIdFromKey = (chatKey) => (chatKey.startsWith("feishu:") ? chatKey.slice("feishu:".length) : chatKey);
   const chatKeyFromId = (chatId) => `feishu:${chatId}`;
@@ -208,6 +245,79 @@ export function createFeishuBridge(deps) {
     }, delay);
   }
 
+  async function sendSkillProposalCards(chatId, ids, options = {}) {
+    if (!ids?.length) return;
+    const unique = [...new Set(ids)].filter((id) => /^[a-f0-9]{8}$/i.test(id));
+    for (const rawId of unique) {
+      const id = rawId.toLowerCase();
+      if (!skillProposals) {
+        await api.sendText(chatId, `💡 生成了技能提案 \`${id}\`，可在服务器终端使用 \`wanda skills proposals\` 审批。`);
+        continue;
+      }
+      const res = skillProposals.show(id);
+      if (res.kind === "ok" && res.proposal) {
+        const warnings = collectProposalWarnings(res.proposal);
+        await api.sendCard(
+          chatId,
+          buildSkillProposalCard({
+            proposal: res.proposal,
+            status: "pending",
+            warnings,
+            sourceLabel: options.sourceLabel,
+            downgradedFromAuto: options.downgradedFromAuto,
+          }),
+        );
+      } else {
+        await api.sendText(chatId, `⚠️ 技能提案 \`${id}\` 暂不可用或已过期（${res.error || "missing"}）。`);
+      }
+    }
+  }
+
+  function recordToolTrace(state, turn) {
+    if (!state || !turn) return;
+    state.toolTrace ??= [];
+    state.toolIndex ??= new Map();
+
+    const record = (title, status) => {
+      const cleanTitle = String(title || "").trim();
+      if (!cleanTitle) return;
+      const key = cleanTitle;
+      // Keep chronological occurrences with bounded size
+      if (state.toolTrace.length >= 60) return;
+      state.toolTrace.push({ title: cleanTitle, status: status || "completed" });
+    };
+
+    if (turn.activeTools?.entries) {
+      for (const [id, info] of turn.activeTools.entries()) {
+        if (!id || !info?.title) continue;
+        state.toolIndex.set(id, { title: info.title, status: info.status || "running" });
+      }
+    }
+    if (Array.isArray(turn.recentTools)) {
+      for (const rt of turn.recentTools) {
+        const key = `${rt.title}|${rt.status}`;
+        if (!state.seenRecentKeys.has(key)) {
+          state.seenRecentKeys.add(key);
+          record(rt.title, rt.status);
+        }
+      }
+    }
+  }
+
+  function finalizeToolTrace(state, turn) {
+    const out = Array.isArray(state.toolTrace) ? [...state.toolTrace] : [];
+    const totalReported = (Number(turn.completedTools) || 0) + (Number(turn.failedTools) || 0);
+    if (out.length < totalReported && state.toolIndex?.size) {
+      for (const info of state.toolIndex.values()) {
+        if (out.length >= 60) break;
+        if (!out.some((item) => item.title === info.title)) {
+          out.push({ title: info.title, status: info.status === "failed" ? "failed" : "completed" });
+        }
+      }
+    }
+    return out;
+  }
+
   async function finalizeTurn(state, turn, outcome, origin) {
     state.finished = true;
     if (state.timer) {
@@ -215,13 +325,18 @@ export function createFeishuBridge(deps) {
       state.timer = undefined;
     }
 
+    let hadExplicitProposals = false;
+    let assistantTextForCurator = "";
+
     await ordered(state.chatKey, async () => {
       await clearPendingReaction(state.chatKey);
 
       const raw = turnText(turn, false);
       const proposals = extractSkillProposalDirectives(redactSecrets(raw));
+      hadExplicitProposals = proposals.proposalIds.length > 0;
       const { text: cleanText, requests, truncated } = extractOutboundFiles(proposals.text);
       const trimmed = cleanText.trim();
+      assistantTextForCurator = trimmed;
 
       let finalMarkdown = trimmed;
       let title;
@@ -279,16 +394,65 @@ export function createFeishuBridge(deps) {
       }
 
       if (proposals.proposalIds.length) {
-        await api.sendText(
-          state.chatId,
-          `💡 Wanda 生成了 ${proposals.proposalIds.length} 条技能提案（${proposals.proposalIds.join(", ")}），可在服务器终端使用 \`wanda skills proposals\` 审批。`,
-        );
+        await sendSkillProposalCards(state.chatId, proposals.proposalIds);
       }
 
       if (requests.length || truncated) {
         await sendOutboundFiles(state.chatKey, state.chatId, requests, truncated, state.baseCwd);
       }
     });
+
+    if (autoCurator && !disposed) {
+      const turnMeta = {
+        outcome,
+        origin: origin ?? "interactive",
+        hadExplicitProposals,
+        isSkillCommand: !!state.isSkillCommand,
+        completedTools: Number(turn.completedTools) || 0,
+        failedTools: Number(turn.failedTools) || 0,
+        steerCount: Number(turn.steerCount) || 0,
+        usedSkills: turn.usedSkills ? [...turn.usedSkills] : [],
+        userPrompt: state.userPrompt || "",
+        assistantText: assistantTextForCurator,
+        toolTrace: finalizeToolTrace(state, turn),
+      };
+      void autoCurator
+        .maybeCurate(state.chatKey, turnMeta)
+        .then((res) => {
+          if (disposed || !res) return undefined;
+          if (res.kind === "proposed" && res.proposal) {
+            return ordered(state.chatKey, () =>
+              api.sendCard(
+                state.chatId,
+                buildSkillProposalCard({
+                  proposal: res.proposal,
+                  status: "pending",
+                  warnings: res.warnings,
+                  sourceLabel: `🤖 自动沉淀识别：${triggerReasonLabel(res.triggerReason)}`,
+                  downgradedFromAuto: !!res.downgradedFromAuto,
+                }),
+              ),
+            );
+          }
+          if (res.kind === "auto_applied" && (res.entry || res.proposal)) {
+            return ordered(state.chatKey, () =>
+              api.sendCard(
+                state.chatId,
+                buildSkillAutoAppliedCard({
+                  entry: res.entry,
+                  proposal: res.proposal,
+                  status: "applied",
+                  triggerReasonLabelText: triggerReasonLabel(res.triggerReason),
+                }),
+              ),
+            );
+          }
+          return undefined;
+        })
+        .catch((error) => {
+          log("feishu_auto_curator_send_error", { error: error instanceof Error ? error.message : String(error) });
+        });
+    }
   }
 
   async function approveByIndex(chatKey, index) {
@@ -311,6 +475,11 @@ export function createFeishuBridge(deps) {
     sendMarkdown,
     sendOutboundFiles,
     approveByIndex,
+    skillProposals,
+    autoCurator,
+    sendSkillProposalCards,
+    getSkillOptions,
+    markSkillCommand: (chatKey) => pendingSkillCommands.add(chatKey),
   });
 
   // Subscribe to all Wanda SessionManager bridge events
@@ -320,6 +489,7 @@ export function createFeishuBridge(deps) {
     const chatId = e.chatKey ? chatIdFromKey(e.chatKey) : undefined;
 
     if (e.kind === "turn-start") {
+      const isSkillCommand = pendingSkillCommands.delete(e.chatKey);
       const state = {
         chatKey: e.chatKey,
         chatId,
@@ -330,7 +500,13 @@ export function createFeishuBridge(deps) {
         lastRendered: "",
         timer: undefined,
         finished: false,
+        userPrompt: lastUserPrompts.get(e.chatKey) || "",
+        isSkillCommand,
+        toolTrace: [],
+        toolIndex: new Map(),
+        seenRecentKeys: new Set(),
       };
+      recordToolTrace(state, e.turn);
       activeTurns.set(e.turn.turnId, state);
       scheduleStreamRender(state);
       return;
@@ -340,6 +516,7 @@ export function createFeishuBridge(deps) {
       const state = activeTurns.get(e.turn.turnId);
       if (state) {
         state.turn = e.turn;
+        recordToolTrace(state, e.turn);
         scheduleStreamRender(state);
       }
       return;
@@ -424,6 +601,9 @@ export function createFeishuBridge(deps) {
       void ordered(e.chatKey, async () => {
         if (cleanText.trim()) {
           await sendMarkdown(chatId, cleanText.trim());
+        }
+        if (proposals.proposalIds.length) {
+          await sendSkillProposalCards(chatId, proposals.proposalIds);
         }
         if (requests.length || truncated) {
           await sendOutboundFiles(e.chatKey, chatId, requests, truncated, baseCwd);
@@ -644,6 +824,10 @@ export function createFeishuBridge(deps) {
       return;
     }
 
+    if (promptText) {
+      lastUserPrompts.set(chatKey, promptText);
+    }
+
     try {
       if (downloadedImages.length || downloadedDocuments.length) {
         await manager.submitBatch(chatKey, {
@@ -725,6 +909,7 @@ export function createFeishuBridge(deps) {
   async function handleCardAction(data) {
     const openId = data?.operator?.open_id || "";
     const chatId = data?.context?.open_chat_id || data?.open_chat_id || "";
+    const openMessageId = data?.context?.open_message_id || data?.open_message_id || "";
     const value = data?.action?.value;
 
     if (!openId || config.feishu.allowedOpenIds.size === 0 || !config.feishu.allowedOpenIds.has(openId)) {
@@ -769,6 +954,156 @@ export function createFeishuBridge(deps) {
         await manager.setConfig(chatKey, String(value.configId), String(value.value));
         void api.sendText(chatId, `✅ 已将 ${value.configId} 切换为：${value.value}`).catch(() => {});
         return { toast: { type: "success", content: `已切换为 ${value.value}` } };
+      } catch (error) {
+        return {
+          toast: {
+            type: "error",
+            content: error instanceof Error ? error.message.slice(0, 80) : "切换失败",
+          },
+        };
+      }
+    }
+
+    if (value.kind === "skill_proposal") {
+      if (!skillProposals) {
+        return { toast: { type: "warning", content: "技能提案服务未启用" } };
+      }
+      const proposalId = String(value.proposalId || "").toLowerCase();
+      const action = String(value.action || "");
+      if (!/^[a-f0-9]{8}$/.test(proposalId)) {
+        return { toast: { type: "warning", content: "无效的提案 ID" } };
+      }
+
+      if (action === "show") {
+        void ordered(chatKey, () => sendSkillProposalCards(chatId, [proposalId])).catch(() => {});
+        return { toast: { type: "info", content: `正在打开提案 ${proposalId}` } };
+      }
+
+      if (action === "approve") {
+        const res = skillProposals.approve(proposalId);
+        if (res.kind === "error") {
+          const msgMap = {
+            missing: "该提案已过期或已处理",
+            conflict: "磁盘文件已变动，请重新生成提案",
+            busy: "技能库正忙，请稍后重试",
+          };
+          return { toast: { type: "warning", content: msgMap[res.error] ?? `批准失败：${res.error}` } };
+        }
+        const hist = skillProposals.history(res.proposal.name, 1);
+        const entryId = hist.kind === "ok" ? hist.entries[0]?.entryId : undefined;
+        if (openMessageId) {
+          const updatedCard = buildSkillProposalCard({
+            proposal: res.proposal,
+            status: "approved",
+            entryId,
+          });
+          void api.patchCard(openMessageId, updatedCard).catch((err) => {
+            log("feishu_skill_card_patch_error", { error: String(err) });
+          });
+        }
+        return { toast: { type: "success", content: `已批准并写入 ${res.proposal.name}` } };
+      }
+
+      if (action === "reject") {
+        const res = skillProposals.reject(proposalId);
+        if (res.kind === "error") {
+          return { toast: { type: "warning", content: res.error === "missing" ? "该提案已过期或已处理" : `拒绝失败：${res.error}` } };
+        }
+        if (openMessageId) {
+          const updatedCard = buildSkillProposalCard({
+            proposal: res.proposal,
+            status: "rejected",
+          });
+          void api.patchCard(openMessageId, updatedCard).catch((err) => {
+            log("feishu_skill_card_patch_error", { error: String(err) });
+          });
+        }
+        return { toast: { type: "info", content: `已拒绝提案 ${proposalId}` } };
+      }
+    }
+
+    if (value.kind === "skill_history" && value.action === "rollback") {
+      if (!skillProposals) {
+        return { toast: { type: "warning", content: "技能历史服务未启用" } };
+      }
+      const entryId = String(value.entryId || "").toLowerCase();
+      if (!/^[a-f0-9]{8}$/.test(entryId)) {
+        return { toast: { type: "warning", content: "无效的历史 ID" } };
+      }
+      const res = skillProposals.rollback(entryId);
+      if (res.kind === "error") {
+        const msgMap = {
+          missing: "未找到该历史记录",
+          conflict: "文件已被后续修改，无法直接回滚",
+          busy: "技能库正忙，请稍后重试",
+        };
+        return { toast: { type: "warning", content: msgMap[res.error] ?? `回滚失败：${res.error}` } };
+      }
+      if (openMessageId) {
+        const updatedCard = buildSkillAutoAppliedCard({
+          entry: res.entry,
+          status: "rolled_back",
+        });
+        void api.patchCard(openMessageId, updatedCard).catch((err) => {
+          log("feishu_skill_rollback_patch_error", { error: String(err) });
+        });
+      }
+      return { toast: { type: "success", content: `已回滚 ${res.entry.name}` } };
+    }
+
+    if (value.kind === "skill_view" && value.name) {
+      const read = readBotSkill(getSkillOptions(), String(value.name));
+      if (read.kind !== "ok") {
+        return { toast: { type: "warning", content: `技能不可用：${read.kind}` } };
+      }
+      void ordered(chatKey, () =>
+        api.sendCard(
+          chatId,
+          buildSkillDetailCard({
+            name: read.name,
+            content: read.text,
+            source: read.source,
+            truncated: !!read.truncated,
+          }),
+        ),
+      ).catch(() => {});
+      return { toast: { type: "info", content: `已打开 ${read.name}` } };
+    }
+
+    if (value.kind === "skill_proposals_list") {
+      if (!skillProposals) {
+        return { toast: { type: "warning", content: "技能提案服务未启用" } };
+      }
+      const res = skillProposals.list();
+      if (res.kind === "ok") {
+        void ordered(chatKey, () =>
+          api.sendCard(chatId, buildSkillProposalsListCard({ proposals: res.proposals })),
+        ).catch(() => {});
+        return { toast: { type: "info", content: `共 ${res.proposals.length} 条待审提案` } };
+      }
+      return { toast: { type: "warning", content: `读取失败：${res.error}` } };
+    }
+
+    if (value.kind === "skill_auto_mode" && isAutoSkillMode(value.mode)) {
+      if (!autoCurator) {
+        return { toast: { type: "warning", content: "自动沉淀引擎未启用" } };
+      }
+      try {
+        autoCurator.setMode(value.mode);
+        if (openMessageId) {
+          const listing = listBotSkills(getSkillOptions());
+          const pendingRes = skillProposals?.list?.();
+          const pendingCount = pendingRes?.kind === "ok" ? pendingRes.proposals.length : 0;
+          const updatedCard = buildSkillsListCard({
+            skills: listing.skills,
+            pendingCount,
+            autoMode: autoCurator.getMode(),
+          });
+          void api.patchCard(openMessageId, updatedCard).catch((err) => {
+            log("feishu_skill_mode_patch_error", { error: String(err) });
+          });
+        }
+        return { toast: { type: "success", content: `已切换自动沉淀模式为 ${value.mode}` } };
       } catch (error) {
         return {
           toast: {

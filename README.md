@@ -2,7 +2,7 @@
 
 本仓库包含基于 Wanda 官方核心运行时（`~/.wanda/app/dist/core-runtime.js`）构建的两个独立 IM 桥接服务：
 
-- **[feishu/](feishu/README.md)**（`wanda-feishu`）：飞书 / Lark 官方 WebSocket 长连接机器人，支持终端扫码一键建应用、自动配权限与事件回调、流式卡片回复、卡片按钮审批与提问、图片/文件双向收发。
+- **[feishu/](feishu/README.md)**（`wanda-feishu`）：飞书 / Lark 官方 WebSocket 长连接机器人，支持终端扫码一键建应用、自动配权限与事件回调、流式卡片回复、卡片按钮审批与提问、图片/文件双向收发，以及自动 Skill 沉淀（`auto-curator`）、`skill-curator` MCP、`/learn`、技能审批/一键回滚卡片和无头浏览器 MCP 接入指南。
 - **[weixin/](weixin/README.md)**（`wanda-weixin`）：微信官方 iLink Bot 长轮询机器人（与 Hermes Agent / OpenClaw 相同的扫码协议），支持终端扫码一键连接与配对码验证、AES-128-ECB 加密 CDN 图片/视频/文件双向收发、微信语音转文字、实时「正在输入」状态、全套 Wanda 斜杠命令。
 
 两个桥接与本机 Telegram Wanda **共用 `~/.wanda/workspace` 大脑**（`BOT.md`、`MEMORY.md`、`history/`、`.agents/skills/`、`shared/`），但拥有各自独立的状态目录（`~/.wanda/feishu/state/`、`~/.wanda/weixin/state/`）和独立的 systemd 用户服务，互不干扰。

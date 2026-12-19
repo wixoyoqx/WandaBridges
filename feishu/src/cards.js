@@ -1,4 +1,4 @@
-import { redact, redactSecrets } from "./wanda-core.js";
+import { buildSkillDiff, redact, redactSecrets } from "./wanda-core.js";
 
 export const MAX_CARD_TEXT_CHARS = 12000;
 
@@ -431,6 +431,493 @@ export function buildQuestionCard({ question, locale = "zh" }) {
         content: question.status ? "提问（已结束）" : "💬 Wanda 需要你的确认",
       },
       template: question.status ? "grey" : "wathet",
+    },
+    body: { elements },
+  };
+}
+
+const MAX_SKILL_DIFF_CHARS = 3500;
+const SKILL_ACTION_ZH = {
+  create: "创建",
+  update: "更新",
+  delete: "删除",
+  rollback: "回滚",
+};
+
+function safeCodeFence(text, lang = "") {
+  const body = redactSecrets(String(text ?? ""));
+  let fence = "```";
+  while (body.includes(fence)) {
+    fence += "`";
+  }
+  return `${fence}${lang}\n${body}\n${fence}`;
+}
+
+function truncateText(text, maxChars = MAX_SKILL_DIFF_CHARS) {
+  const s = String(text ?? "");
+  if (s.length <= maxChars) return s;
+  return `${s.slice(0, maxChars)}\n…（内容较长，已截断显示）`;
+}
+
+function buildDiffSections(beforeFiles = {}, afterFiles = {}, maxChars = MAX_SKILL_DIFF_CHARS) {
+  const keys = [...new Set([...Object.keys(beforeFiles), ...Object.keys(afterFiles)])];
+  const sections = [];
+  let remaining = maxChars;
+
+  for (const key of keys) {
+    const prev = beforeFiles[key];
+    const next = afterFiles[key];
+    if (prev?.content === next?.content && !!prev?.executable === !!next?.executable) {
+      continue;
+    }
+    const modeLabel = (f) => (!f ? "—" : f.executable ? "0700" : "0600");
+    const header = `**${key}** (\`${modeLabel(prev)} → ${modeLabel(next)}\`)`;
+    if (remaining <= 100) {
+      sections.push(`${header}\n<font color='grey'>（其余变更因长度限制省略）</font>`);
+      break;
+    }
+    const diff = prev?.content !== next?.content
+      ? buildSkillDiff(prev?.content ?? "", next?.content ?? "")
+      : "（仅权限变更）";
+    const clipped = truncateText(diff, Math.max(200, remaining - header.length - 16));
+    sections.push(`${header}\n${safeCodeFence(clipped, "diff")}`);
+    remaining -= header.length + clipped.length + 16;
+  }
+
+  return sections.join("\n\n");
+}
+
+function callbackButton(text, value, type = "default") {
+  return {
+    tag: "column",
+    width: "auto",
+    elements: [
+      {
+        tag: "button",
+        text: { tag: "plain_text", content: text },
+        type,
+        behaviors: [{ type: "callback", value }],
+      },
+    ],
+  };
+}
+
+/**
+ * Feishu Card JSON 2.0 for skill proposals (pending, approved, rejected, rolled_back, expired).
+ */
+export function buildSkillProposalCard({
+  proposal,
+  status = "pending",
+  entryId,
+  warnings = [],
+  sourceLabel,
+  downgradedFromAuto = false,
+}) {
+  const actionLabel = SKILL_ACTION_ZH[proposal.action] ?? proposal.action;
+  const metaLines = [
+    `- **操作**: ${actionLabel} \`${proposal.name}\``,
+    `- **提案 ID**: \`${proposal.proposalId}\``,
+    `- **原因**: ${redactSecrets(proposal.rationale || "").replace(/\s+/g, " ").trim()}`,
+  ];
+  if (sourceLabel) {
+    metaLines.push(`- **来源**: ${sourceLabel}`);
+  }
+  if (proposal.expiresAt && status === "pending") {
+    metaLines.push(`- **过期时间**: \`${proposal.expiresAt.replace("T", " ").slice(0, 16)} UTC\``);
+  }
+
+  const elements = [
+    {
+      tag: "markdown",
+      content: metaLines.join("\n"),
+    },
+  ];
+
+  if (warnings?.length) {
+    const prefix = downgradedFromAuto ? "⚠️ 检测到风险或缩减，已自动降级为人工审批" : "⚠️ 风险提示";
+    elements.push({
+      tag: "markdown",
+      content: `<font color='orange'>${prefix}：${warnings.join(", ")}</font>`,
+    });
+  }
+
+  const diffMd = buildDiffSections(proposal.before?.files, proposal.after?.files, MAX_SKILL_DIFF_CHARS);
+  if (diffMd) {
+    elements.push({ tag: "hr" });
+    elements.push({
+      tag: "markdown",
+      content: diffMd,
+    });
+  }
+
+  let headerTitle = `🧩 技能提案（${actionLabel}）：${proposal.name}`;
+  let headerTemplate = "purple";
+
+  if (status === "pending") {
+    elements.push({ tag: "hr" });
+    elements.push({
+      tag: "column_set",
+      flex_mode: "flow",
+      horizontal_spacing: "8px",
+      columns: [
+        callbackButton(
+          "✅ 批准并写入",
+          { kind: "skill_proposal", action: "approve", proposalId: proposal.proposalId },
+          "primary",
+        ),
+        callbackButton(
+          "❌ 拒绝",
+          { kind: "skill_proposal", action: "reject", proposalId: proposal.proposalId },
+          "danger",
+        ),
+      ],
+    });
+    elements.push({
+      tag: "markdown",
+      content: "<font color='grey'>批准后可通过 `skill_read` 在当前会话立即使用，或执行 `/new` 刷新原生技能发现。</font>",
+    });
+  } else if (status === "approved") {
+    headerTitle = `✅ 技能已写入：${proposal.name}`;
+    headerTemplate = "green";
+    elements.push({ tag: "hr" });
+    elements.push({
+      tag: "markdown",
+      content: entryId
+        ? `**✅ 已批准并写入**（历史 ID: \`${entryId}\`）`
+        : "**✅ 已批准并写入**",
+    });
+    if (entryId) {
+      elements.push({
+        tag: "column_set",
+        flex_mode: "flow",
+        horizontal_spacing: "8px",
+        columns: [
+          callbackButton(
+            "📄 查看全文",
+            { kind: "skill_view", name: proposal.name },
+            "default",
+          ),
+          callbackButton(
+            "↩️ 撤销回滚",
+            { kind: "skill_history", action: "rollback", entryId },
+            "danger",
+          ),
+        ],
+      });
+    }
+  } else if (status === "rejected") {
+    headerTitle = `🚫 技能提案已拒绝：${proposal.name}`;
+    headerTemplate = "grey";
+    elements.push({ tag: "hr" });
+    elements.push({ tag: "markdown", content: "**❌ 已拒绝**" });
+  } else if (status === "rolled_back") {
+    headerTitle = `↩️ 技能变更已回滚：${proposal.name}`;
+    headerTemplate = "grey";
+    elements.push({ tag: "hr" });
+    elements.push({ tag: "markdown", content: "**↩️ 已撤销回滚**" });
+  } else if (status === "expired") {
+    headerTitle = `⌛ 技能提案已过期：${proposal.name}`;
+    headerTemplate = "grey";
+    elements.push({ tag: "hr" });
+    elements.push({ tag: "markdown", content: "**⌛ 已过期或已处理**" });
+  }
+
+  return {
+    schema: "2.0",
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      title: { tag: "plain_text", content: headerTitle.slice(0, 80) },
+      template: headerTemplate,
+    },
+    body: { elements },
+  };
+}
+
+/**
+ * Feishu Card JSON 2.0 notifying that auto-skill applied a clean SKILL.md change.
+ */
+export function buildSkillAutoAppliedCard({
+  entry,
+  proposal,
+  status = "applied",
+  triggerReasonLabelText = "自动沉淀识别",
+}) {
+  const name = entry?.name ?? proposal?.name ?? "unknown";
+  const entryId = entry?.entryId;
+  const actionLabel = SKILL_ACTION_ZH[entry?.kind ?? proposal?.action] ?? "更新";
+  const rationale = entry?.rationale ?? proposal?.rationale ?? "";
+
+  const elements = [
+    {
+      tag: "markdown",
+      content: [
+        `- **操作**: ${actionLabel} \`${name}\``,
+        `- **触发**: ${triggerReasonLabelText}`,
+        `- **原因**: ${redactSecrets(rationale).replace(/\s+/g, " ").trim()}`,
+        entryId ? `- **历史 ID**: \`${entryId}\`` : "",
+      ].filter(Boolean).join("\n"),
+    },
+  ];
+
+  const diffMd = buildDiffSections(
+    entry?.before?.files ?? proposal?.before?.files,
+    entry?.after?.files ?? proposal?.after?.files,
+    2400,
+  );
+  if (diffMd) {
+    elements.push({ tag: "hr" });
+    elements.push({ tag: "markdown", content: diffMd });
+  }
+
+  let headerTitle = `✨ 已自动沉淀技能：${name}`;
+  let headerTemplate = "green";
+
+  if (status === "applied") {
+    const buttons = [
+      callbackButton("📄 查看全文", { kind: "skill_view", name }, "default"),
+    ];
+    if (entryId) {
+      buttons.push(
+        callbackButton(
+          "↩️ 一键回滚",
+          { kind: "skill_history", action: "rollback", entryId },
+          "danger",
+        ),
+      );
+    }
+    elements.push({ tag: "hr" });
+    elements.push({
+      tag: "column_set",
+      flex_mode: "flow",
+      horizontal_spacing: "8px",
+      columns: buttons,
+    });
+    elements.push({
+      tag: "markdown",
+      content: "<font color='grey'>可通过 `skill_read` 在当前会话立即使用，或执行 `/new` 刷新原生发现。</font>",
+    });
+  } else {
+    headerTitle = `↩️ 已回滚自动沉淀技能：${name}`;
+    headerTemplate = "grey";
+    elements.push({ tag: "hr" });
+    elements.push({ tag: "markdown", content: "**↩️ 该次自动沉淀已回滚**" });
+  }
+
+  return {
+    schema: "2.0",
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      title: { tag: "plain_text", content: headerTitle.slice(0, 80) },
+      template: headerTemplate,
+    },
+    body: { elements },
+  };
+}
+
+const AUTO_MODE_DISPLAY = {
+  propose: "自动提炼·卡片审批",
+  auto_md: "自动落盘·可回滚",
+  off: "已关闭",
+};
+
+/**
+ * Feishu Card JSON 2.0 listing installed skills and auto-skill mode controls.
+ */
+export function buildSkillsListCard({ skills = [], pendingCount = 0, autoMode = "propose" }) {
+  const modeLabel = AUTO_MODE_DISPLAY[autoMode] ?? autoMode;
+  const elements = [
+    {
+      tag: "markdown",
+      content: `**自动沉淀模式**：\`${modeLabel}\`　|　**已安装技能**：${skills.length}　|　**待审提案**：${pendingCount}`,
+    },
+    {
+      tag: "column_set",
+      flex_mode: "flow",
+      horizontal_spacing: "8px",
+      columns: [
+        callbackButton(
+          autoMode === "propose" ? "✓ 卡片审批" : "卡片审批",
+          { kind: "skill_auto_mode", mode: "propose" },
+          autoMode === "propose" ? "primary" : "default",
+        ),
+        callbackButton(
+          autoMode === "auto_md" ? "✓ 自动落盘" : "自动落盘",
+          { kind: "skill_auto_mode", mode: "auto_md" },
+          autoMode === "auto_md" ? "primary" : "default",
+        ),
+        callbackButton(
+          autoMode === "off" ? "✓ 关闭自动" : "关闭自动",
+          { kind: "skill_auto_mode", mode: "off" },
+          autoMode === "off" ? "danger" : "default",
+        ),
+      ],
+    },
+  ];
+
+  if (pendingCount > 0) {
+    elements.push({
+      tag: "column_set",
+      flex_mode: "flow",
+      horizontal_spacing: "8px",
+      columns: [
+        callbackButton(
+          `📋 查看待审提案 (${pendingCount})`,
+          { kind: "skill_proposals_list" },
+          "primary",
+        ),
+      ],
+    });
+  }
+
+  elements.push({ tag: "hr" });
+
+  if (!skills.length) {
+    elements.push({ tag: "markdown", content: "当前暂无已安装技能。" });
+  } else {
+    const visible = skills.slice(0, 20);
+    const lines = visible.map((s) => {
+      const desc = redactSecrets(String(s.description || "无描述")).replace(/\s+/g, " ").slice(0, 80);
+      const srcTag = s.source && s.source !== "bot" ? ` _(${s.source})_` : "";
+      return `- **\`${s.name}\`**${srcTag}：${desc}`;
+    });
+    if (skills.length > 20) {
+      lines.push(`\n<font color='grey'>共 ${skills.length} 个技能，仅显示前 20 个。</font>`);
+    }
+    elements.push({ tag: "markdown", content: lines.join("\n") });
+    elements.push({
+      tag: "column_set",
+      flex_mode: "flow",
+      horizontal_spacing: "8px",
+      columns: visible.map((s) =>
+        callbackButton(`查看 ${s.name}`.slice(0, 32), { kind: "skill_view", name: s.name }, "default"),
+      ),
+    });
+  }
+
+  elements.push({
+    tag: "markdown",
+    content: "<font color='grey'>常用命令：`/learn <路径/URL/主题>`、`/skills draft [说明]`、`/skills proposals`、`/skills history`、`/skills audit`</font>",
+  });
+
+  return {
+    schema: "2.0",
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      title: { tag: "plain_text", content: "🧰 技能库与自动沉淀" },
+      template: "blue",
+    },
+    body: { elements },
+  };
+}
+
+/**
+ * Feishu Card JSON 2.0 showing a single skill's details and SKILL.md content.
+ */
+export function buildSkillDetailCard({ name, content, supportingFiles = [], source = "bot", truncated = false }) {
+  const meta = [`- **技能名**: \`${name}\``, `- **来源**: \`${source}\``];
+  if (supportingFiles.length) {
+    meta.push(`- **配套文件**: ${supportingFiles.map((f) => `\`${f.path || f}\``).join("、")}`);
+  }
+  const body = truncateText(content || "", 5500);
+  const elements = [
+    { tag: "markdown", content: meta.join("\n") },
+    { tag: "hr" },
+    { tag: "markdown", content: safeCodeFence(body, "markdown") },
+  ];
+  if (truncated) {
+    elements.push({
+      tag: "markdown",
+      content: "<font color='grey'>（SKILL.md 超出单卡显示上限，已截断）</font>",
+    });
+  }
+  return {
+    schema: "2.0",
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      title: { tag: "plain_text", content: `📄 技能详情：${name}`.slice(0, 80) },
+      template: "wathet",
+    },
+    body: { elements },
+  };
+}
+
+/**
+ * Feishu Card JSON 2.0 listing pending skill proposals.
+ */
+export function buildSkillProposalsListCard({ proposals = [] }) {
+  const elements = [];
+  if (!proposals.length) {
+    elements.push({ tag: "markdown", content: "当前没有待审技能提案。" });
+  } else {
+    const visible = proposals.slice(0, 15);
+    const lines = visible.map((p) => {
+      const actionLabel = SKILL_ACTION_ZH[p.action] ?? p.action;
+      const reason = redactSecrets(p.rationale || "").replace(/\s+/g, " ").slice(0, 60);
+      return `- \`${p.proposalId}\` · **${actionLabel}** \`${p.name}\` — ${reason}`;
+    });
+    if (proposals.length > 15) {
+      lines.push(`\n<font color='grey'>共 ${proposals.length} 条提案，仅显示前 15 条。</font>`);
+    }
+    elements.push({ tag: "markdown", content: lines.join("\n") });
+    elements.push({
+      tag: "column_set",
+      flex_mode: "flow",
+      horizontal_spacing: "8px",
+      columns: visible.map((p) =>
+        callbackButton(
+          `🔍 ${p.proposalId} · ${p.name}`.slice(0, 36),
+          { kind: "skill_proposal", action: "show", proposalId: p.proposalId },
+          "default",
+        ),
+      ),
+    });
+  }
+  return {
+    schema: "2.0",
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      title: { tag: "plain_text", content: `📋 待审技能提案 (${proposals.length})` },
+      template: proposals.length ? "purple" : "grey",
+    },
+    body: { elements },
+  };
+}
+
+/**
+ * Feishu Card JSON 2.0 listing recent skill change history with rollback buttons.
+ */
+export function buildSkillHistoryCard({ entries = [] }) {
+  const elements = [];
+  if (!entries.length) {
+    elements.push({ tag: "markdown", content: "暂无技能变更记录。" });
+  } else {
+    const visible = entries.slice(0, 12);
+    const lines = visible.map((e) => {
+      const kindLabel = SKILL_ACTION_ZH[e.kind] ?? e.kind;
+      const ts = String(e.recordedAt || "").replace("T", " ").slice(0, 16);
+      const reason = redactSecrets(e.rationale || "").replace(/\s+/g, " ").slice(0, 50);
+      return `- \`${e.entryId}\` · **${kindLabel}** \`${e.name}\` (${ts}) — ${reason}`;
+    });
+    elements.push({ tag: "markdown", content: lines.join("\n") });
+    elements.push({
+      tag: "column_set",
+      flex_mode: "flow",
+      horizontal_spacing: "8px",
+      columns: visible.map((e) =>
+        callbackButton(
+          `↩️ 回滚 ${e.entryId}`,
+          { kind: "skill_history", action: "rollback", entryId: e.entryId },
+          "default",
+        ),
+      ),
+    });
+  }
+  return {
+    schema: "2.0",
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      title: { tag: "plain_text", content: "🕘 技能变更历史" },
+      template: "wathet",
     },
     body: { elements },
   };

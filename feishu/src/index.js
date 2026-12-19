@@ -81,6 +81,7 @@ export async function runFeishuBot(hooks, launch) {
     config,
     manager,
     api,
+    childEnv,
     getBackendInfo: () => ({
       wandaVersion,
       version: backendVersion,

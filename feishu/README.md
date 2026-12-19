@@ -101,6 +101,41 @@ wanda-feishu qr --no-restart
 ## 四、飞书内可用斜杠命令
 
 在飞书私聊中发送 `/help` 可随时查看全部命令，支持：
-`/new`、`/cancel`、`/status`、`/model`、`/effort`、`/mode`、`/cwd`、`/sessions`、`/resume`、`/compact`、`/btw`、`/bg`、`/queue`、`/memory`、`/history`、`/send`、`/approve`、`/commands`、`/whoami`。
+`/new`、`/cancel`、`/status`、`/model`、`/effort`、`/mode`、`/cwd`、`/sessions`、`/resume`、`/compact`、`/btw`、`/bg`、`/queue`、`/skills`、`/learn`、`/memory`、`/history`、`/send`、`/approve`、`/commands`、`/whoami`。
 
 也支持直接发送图片、文件，以及引用历史消息进行追问。
+
+---
+
+## 五、自动 Skill 沉淀、交互卡片与 MCP 闭环
+
+- **结构化技能 MCP（`skill-curator`）**：通过 `src/skill-curator-mcp.js` 暴露 `skill_list`、`skill_read`、`skill_search`、`skill_propose`、`skill_proposals`、`skill_history`，复用 Wanda 原生 `SkillProposalService`。支持在当前会话通过 `skill_read` 立即读取新技能，无需等待 `/new`。
+- **后台自动沉淀引擎（`src/auto-curator.js`）**：每轮交互结束后按确定性规则（默认 ≥5 次工具调用、出现排障修复、或已用技能出现报错/纠偏）异步调用 `agy --mode plan --sandbox --no-server --output-format json -p ...` 进行严格 JSON 决策，支持两种模式（通过 `/skills auto` 动态切换并持久化到 `state/auto-skill-prefs.json`）：
+  - `propose`（默认）：生成待审提案并发送飞书交互审批卡片；
+  - `auto_md`：纯 `SKILL.md` 且无风险/缩减警告时自动落盘，并发送带「查看全文 / 一键回滚」按钮的通知卡；涉及脚本或风险警告时自动降级为审批卡。
+- **飞书卡片 2.0 闭环**：支持 `/skills`（`list` / `proposals` / `show` / `approve` / `reject` / `history` / `rollback` / `audit` / `draft` / `use` / `auto`）与 `/learn <路径 | URL | 主题>`；提案卡可一键「批准并写入 / 拒绝」，批准后原地更新为「查看全文 / 撤销回滚」。
+- **可选环境变量**（见 `.env.example`）：`FEISHU_AUTO_SKILL_ENABLED`、`FEISHU_AUTO_SKILL_MODE`（`propose|auto_md`）、`FEISHU_AUTO_SKILL_MIN_TOOLS`、`FEISHU_AUTO_SKILL_COOLDOWN_SEC`、`FEISHU_AUTO_SKILL_MODEL`、`FEISHU_AUTO_SKILL_TIMEOUT_SEC`。
+
+### 注册 Antigravity MCP（可选）
+
+```bash
+# 1. 注册 skill-curator MCP
+agy mcp add \
+  --env DEFAULT_CWD="$HOME/.wanda/workspace" \
+  --env ALLOWED_CWD_ROOTS="$HOME/.wanda/workspace" \
+  --env STATE_FILE="$HOME/.wanda/feishu/state/state.json" \
+  skill-curator -- /usr/bin/node "$HOME/.wanda/feishu/app/src/skill-curator-mcp.js"
+
+# 2. 如需无头浏览器截图与网页交互，安装 @playwright/mcp + Chromium 后注册 browser MCP
+mkdir -p "$HOME/.wanda/browser-mcp" "$HOME/.wanda/workspace/.wanda-browser"
+(cd "$HOME/.wanda/browser-mcp" && npm init -y && npm install @playwright/mcp playwright && npx playwright install chromium && npx playwright install-deps chromium)
+CHROME_BIN=$(find "$HOME/.cache/ms-playwright" -maxdepth 4 -type f -name chrome | head -n 1)
+agy mcp add browser -- \
+  "$HOME/.wanda/browser-mcp/node_modules/.bin/playwright-mcp" \
+  --headless --no-sandbox \
+  --executable-path "$CHROME_BIN" \
+  --output-dir "$HOME/.wanda/workspace/.wanda-browser" \
+  --viewport-size 1280x800
+```
+
+注册完成后执行 `wanda-feishu restart`，并在飞书内发送 `/new` 开启新会话加载 MCP。

@@ -1,12 +1,31 @@
 import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 
 export const WANDA_CORE_PATH = process.env.WANDA_CORE_PATH
   ? resolve(process.env.WANDA_CORE_PATH)
   : resolve(homedir(), ".wanda/app/dist/core-runtime.js");
 
-const wandaCore = await import(pathToFileURL(WANDA_CORE_PATH).href);
+const WANDA_DIST_DIR = dirname(WANDA_CORE_PATH);
+const importDist = (rel) => import(pathToFileURL(resolve(WANDA_DIST_DIR, rel)).href);
+
+const [
+  wandaCore,
+  skillsStore,
+  skillsMod,
+  skillsFormat,
+  skillsAudit,
+  sessionPrompts,
+  acpFraming,
+] = await Promise.all([
+  import(pathToFileURL(WANDA_CORE_PATH).href),
+  importDist("bridge/skills/store.js"),
+  importDist("bridge/skills/skills.js"),
+  importDist("bridge/skills/format.js"),
+  importDist("bridge/skills/audit.js"),
+  importDist("bridge/session/prompts.js"),
+  importDist("acp-proxy/framing.js"),
+]);
 
 export const {
   configuredApprovalMode,
@@ -55,3 +74,46 @@ export const {
   resolveLocale,
   formatUiError,
 } = wandaCore;
+
+export const {
+  SkillProposalService,
+  MAX_SKILL_PROPOSALS_PER_TURN,
+  scanSkillRegressionWarnings,
+} = skillsStore;
+
+export const {
+  listBotSkills,
+  readBotSkill,
+  readBotSkillSource,
+  readSupportingFile,
+  enumerateSkillSupportingFiles,
+  skillDescription,
+  scanSkillScriptWarnings,
+  isValidSkillSupportingPath,
+  parseSkillFrontmatter,
+  SKILL_NAME_PATTERN,
+  SKILL_FILENAME,
+} = skillsMod;
+
+export const {
+  changeId,
+  summary: skillChangeSummary,
+  details: skillChangeDetails,
+  buildSkillDiff,
+} = skillsFormat;
+
+export const {
+  auditBotSkills,
+  formatSkillAuditReport,
+} = skillsAudit;
+
+export const {
+  cleanSkillFocus,
+  skillDraftPrompt,
+  skillUsePrompt,
+} = sessionPrompts;
+
+export const {
+  ndjsonFrames,
+  writeSerial,
+} = acpFraming;
