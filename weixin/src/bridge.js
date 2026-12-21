@@ -18,6 +18,7 @@ import {
   splitWeixinText,
 } from "./format.js";
 import { createCommandHandler } from "./commands.js";
+import { createDailyResetTracker } from "./daily-reset.js";
 import { EventDeduplicator, parseWeixinMessage } from "./message-parser.js";
 
 const TYPING_REFRESH_MS = 5_000;
@@ -50,6 +51,18 @@ export function createWeixinBridge(deps) {
   const questions = new Map(); // token -> { chatKey, userId, question }
   const warnedUnauthorized = new Set();
   let disposed = false;
+
+  const dailyResetTracker = deps.dailyReset ?? createDailyResetTracker({
+    dailyReset: config?.weixin?.dailyReset,
+    stateFile: config?.core?.stateFile,
+    now: deps.now,
+    logEvent: (meta) => log("weixin_daily_session_reset", meta),
+    logError: (error, meta) =>
+      log("weixin_daily_session_reset_error", {
+        ...meta,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+  });
 
   const userIdFromKey = (chatKey) => (chatKey.startsWith("weixin:") ? chatKey.slice("weixin:".length) : chatKey);
   const chatKeyFromUserId = (userId) => `weixin:${userId}`;
@@ -302,6 +315,7 @@ export function createWeixinBridge(deps) {
     sendOutboundFiles,
     approveByIndex,
     answerQuestionInput,
+    dailyReset: dailyResetTracker,
   });
 
   // Subscribe to all Wanda SessionManager events
@@ -544,6 +558,21 @@ export function createWeixinBridge(deps) {
       }
       return;
     }
+
+    await dailyResetTracker.checkAndReset(chatKey, {
+      manager,
+      hasPendingInteraction: () =>
+        Boolean(
+          latestPendingApproval(chatKey) ||
+          latestPendingQuestion(chatKey) ||
+          manager.hasPendingTextQuestion?.(chatKey),
+        ),
+      onReset: async ({ notice }) => {
+        if (notice) {
+          await api.sendText(userId, notice).catch(() => {});
+        }
+      },
+    });
 
     try {
       if (downloadedImages.length || downloadedDocuments.length) {

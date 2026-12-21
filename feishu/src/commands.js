@@ -145,6 +145,7 @@ export function createCommandHandler(deps) {
     sessionAllow,
     skillProposals,
     autoCurator,
+    dailyReset,
     sendSkillProposalCards,
     getSkillOptions,
     markSkillCommand,
@@ -233,6 +234,10 @@ export function createCommandHandler(deps) {
             `- **上下文占用**: ${ctxText}`,
             `- **队列 / 后台任务**: ${queue.items.length} 条队列${queue.paused ? "（已暂停）" : ""} / ${bg.length} 个后台任务`,
           ];
+          if (config.feishu?.dailyReset?.enabled) {
+            const dr = config.feishu.dailyReset;
+            lines.push(`- **每日定时重置**: \`${dr.time}\` (\`${dr.timeZone}\`${dr.notify === false ? "，静默" : ""})`);
+          }
           await replyCard(chatId, lines.join("\n"), "Wanda 运行状态", "blue");
           return true;
         }
@@ -246,6 +251,7 @@ export function createCommandHandler(deps) {
           }
           const pathArg = parts.join(" ").trim() || undefined;
           await manager.newSession(chatKey, pathArg, force);
+          dailyReset?.markCurrentCycle?.(chatKey);
           sessionAllow?.revoke?.(chatKey, "session_changed");
           const snap = manager.snapshot(chatKey);
           await replyCard(
@@ -367,6 +373,7 @@ export function createCommandHandler(deps) {
           }
           const session = await manager.resolveSession(chatKey, cmd.arg, cachedSessions.get(chatKey));
           await manager.resumeSession(chatKey, session);
+          dailyReset?.markCurrentCycle?.(chatKey);
           sessionAllow?.revoke?.(chatKey, "session_changed");
           await api.sendText(chatId, `✅ 已恢复会话：${session.title || session.sessionId}`);
           return true;

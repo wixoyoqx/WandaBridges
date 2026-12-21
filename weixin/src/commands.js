@@ -75,6 +75,7 @@ export function createCommandHandler(deps) {
     sendOutboundFiles,
     approveByIndex,
     answerQuestionInput,
+    dailyReset,
   } = deps;
   const cachedSessions = new Map();
   const cachedConfigOptions = new Map(); // `${chatKey}:${configId}` -> items
@@ -137,6 +138,10 @@ export function createCommandHandler(deps) {
             `- 上下文占用：${ctxText}`,
             `- 队列 / 后台任务：${queue.items.length} 条队列${queue.paused ? "（已暂停）" : ""} / ${bg.length} 个后台任务`,
           ];
+          if (config.weixin?.dailyReset?.enabled) {
+            const dr = config.weixin.dailyReset;
+            lines.push(`- 每日定时重置：${dr.time} (${dr.timeZone}${dr.notify === false ? "，静默" : ""})`);
+          }
           await sendFormattedText(userId, lines.join("\n"));
           return true;
         }
@@ -150,6 +155,7 @@ export function createCommandHandler(deps) {
           }
           const pathArg = parts.join(" ").trim() || undefined;
           await manager.newSession(chatKey, pathArg, force);
+          dailyReset?.markCurrentCycle?.(chatKey);
           const snap = manager.snapshot(chatKey);
           await sendFormattedText(
             userId,
@@ -290,6 +296,7 @@ export function createCommandHandler(deps) {
           }
           const session = await manager.resolveSession(chatKey, cmd.arg, cachedSessions.get(chatKey));
           await manager.resumeSession(chatKey, session);
+          dailyReset?.markCurrentCycle?.(chatKey);
           await sendFormattedText(userId, `✅ 已恢复会话：${session.title || session.sessionId}`);
           return true;
         }

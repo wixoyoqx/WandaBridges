@@ -28,6 +28,7 @@ import {
   splitMarkdown,
 } from "./cards.js";
 import { createCommandHandler } from "./commands.js";
+import { createDailyResetTracker } from "./daily-reset.js";
 import { FEISHU_MAX_IMAGE_BYTES } from "./feishu-api.js";
 import { EventDeduplicator, parseFeishuMessageEvent } from "./message-parser.js";
 import { collectProposalWarnings } from "./skill-curator-mcp.js";
@@ -131,6 +132,28 @@ export function createFeishuBridge(deps) {
         })
       : undefined
   );
+  const dailyResetTracker = deps.dailyReset ?? createDailyResetTracker({
+    dailyReset: config?.feishu?.dailyReset,
+    stateFile: config?.core?.stateFile,
+    now: deps.now,
+    logEvent: (meta) => log("feishu_daily_session_reset", meta),
+    logError: (error, meta) =>
+      log("feishu_daily_session_reset_error", {
+        ...meta,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+  });
+
+  function hasPendingInteractionForChat(chatKey) {
+    if (manager.hasPendingTextQuestion?.(chatKey)) return true;
+    for (const entry of approvals.values()) {
+      if (entry.chatKey === chatKey && !entry.approval?.status) return true;
+    }
+    for (const entry of questions.values()) {
+      if (entry.chatKey === chatKey && !entry.question?.status) return true;
+    }
+    return false;
+  }
 
   const chatIdFromKey = (chatKey) => (chatKey.startsWith("feishu:") ? chatKey.slice("feishu:".length) : chatKey);
   const chatKeyFromId = (chatId) => `feishu:${chatId}`;
@@ -712,6 +735,7 @@ export function createFeishuBridge(deps) {
     },
     skillProposals,
     autoCurator,
+    dailyReset: dailyResetTracker,
     sendSkillProposalCards,
     getSkillOptions,
     markSkillCommand: (chatKey) => pendingSkillCommands.add(chatKey),
@@ -1105,6 +1129,17 @@ export function createFeishuBridge(deps) {
     if (promptText) {
       lastUserPrompts.set(chatKey, promptText);
     }
+
+    await dailyResetTracker.checkAndReset(chatKey, {
+      manager,
+      hasPendingInteraction: () => hasPendingInteractionForChat(chatKey),
+      onReset: async ({ notice }) => {
+        revokeSessionAllow(chatKey, { reason: "session_changed" });
+        if (notice) {
+          await api.sendText(chatId, notice).catch(() => {});
+        }
+      },
+    });
 
     try {
       if (downloadedImages.length || downloadedDocuments.length) {

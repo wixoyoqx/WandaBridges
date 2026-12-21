@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
+import { parseDailyResetTime, validateTimeZone } from "./daily-reset.js";
 import { expandPath, loadCoreRuntimeConfig, registerSecret } from "./wanda-core.js";
 
 export const DEFAULT_WEIXIN_BASE_URL = "https://ilinkai.weixin.qq.com";
@@ -126,6 +127,10 @@ export function loadWeixinConfig(env = process.env, home = homedir(), options = 
     "WEIXIN_POLL_TIMEOUT_MS",
   );
 
+  const dailyResetTime = parseDailyResetTime(env.WEIXIN_DAILY_RESET_TIME, "WEIXIN_DAILY_RESET_TIME");
+  const dailyResetTz = validateTimeZone(env.WEIXIN_DAILY_RESET_TZ, "WEIXIN_DAILY_RESET_TZ");
+  const dailyResetNotify = parseBool(env.WEIXIN_DAILY_RESET_NOTIFY, true);
+
   // Default STATE_FILE and DEFAULT_CWD under WANDA_HOME so it never collides with Telegram or Feishu Wanda.
   const wandaHomeRaw = (env.WANDA_HOME?.trim() || "~/.wanda").replace(/\/+$/, "");
   const stateFileRaw = env.STATE_FILE?.trim() || `${wandaHomeRaw}/weixin/state/state.json`;
@@ -155,6 +160,14 @@ export function loadWeixinConfig(env = process.env, home = homedir(), options = 
       stateDir,
       syncBufFile: resolve(stateDir, "sync-buf.json"),
       contextTokensFile: resolve(stateDir, "context-tokens.json"),
+      dailyReset: {
+        enabled: Boolean(dailyResetTime),
+        time: dailyResetTime ? dailyResetTime.formatted : null,
+        hour: dailyResetTime ? dailyResetTime.hour : null,
+        minute: dailyResetTime ? dailyResetTime.minute : null,
+        timeZone: dailyResetTz,
+        notify: dailyResetNotify,
+      },
     },
   };
 }

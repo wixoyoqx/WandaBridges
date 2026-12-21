@@ -71,6 +71,16 @@ wanda-weixin qr --no-restart
 
 > 后端 CLI 路径说明：`.env` 默认自动从 `PATH` 查找 `agy`。如不在默认 `PATH` 中，请在 `~/.wanda/weixin/.env` 中取消注释并填写 `AGY_BINARY` 的绝对路径。
 
+### 每日定时重置会话（可选）
+
+可在 `~/.wanda/weixin/.env` 中按固定钟点开启每日自动日切重置（留空或填 `off` 关闭），修改后执行 `wanda-weixin restart` 生效：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `WEIXIN_DAILY_RESET_TIME` | 空（关闭） | 每日定时重置会话的 24 小时制时间（如 `05:00`）；跨过该钟点后的下一条空闲消息自动开启新会话 |
+| `WEIXIN_DAILY_RESET_TZ` | `Asia/Shanghai` | 每日定时重置使用的 IANA 时区名称 |
+| `WEIXIN_DAILY_RESET_NOTIFY` | `true` | 触发每日自动重置时是否发送轻量提示消息（`false` 为静默重置） |
+
 ---
 
 ## 三、常用运维命令

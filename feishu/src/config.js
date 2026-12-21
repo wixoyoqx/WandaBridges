@@ -1,4 +1,5 @@
 import { homedir } from "node:os";
+import { parseDailyResetTime, validateTimeZone } from "./daily-reset.js";
 import { loadCoreRuntimeConfig, registerSecret } from "./wanda-core.js";
 
 const FEISHU_SECRET_ENV_KEYS = [
@@ -99,6 +100,10 @@ export function loadFeishuConfig(env = process.env, home = homedir(), options = 
   const autoSkillModel = String(env.FEISHU_AUTO_SKILL_MODEL ?? "gemini-4-hydrogen-medium").trim() || "gemini-4-hydrogen-medium";
   const autoSkillTimeoutMs = parsePositiveInt(env.FEISHU_AUTO_SKILL_TIMEOUT_SEC, 90, 15, 300, "FEISHU_AUTO_SKILL_TIMEOUT_SEC") * 1000;
 
+  const dailyResetTime = parseDailyResetTime(env.FEISHU_DAILY_RESET_TIME, "FEISHU_DAILY_RESET_TIME");
+  const dailyResetTz = validateTimeZone(env.FEISHU_DAILY_RESET_TZ, "FEISHU_DAILY_RESET_TZ");
+  const dailyResetNotify = parseBool(env.FEISHU_DAILY_RESET_NOTIFY, true);
+
   // Default STATE_FILE and DEFAULT_CWD under WANDA_HOME so it never collides with Telegram Wanda.
   const wandaHomeRaw = (env.WANDA_HOME?.trim() || "~/.wanda").replace(/\/+$/, "");
   const coreEnv = {
@@ -128,6 +133,14 @@ export function loadFeishuConfig(env = process.env, home = homedir(), options = 
         cooldownSec: autoSkillCooldownSec,
         model: autoSkillModel,
         timeoutMs: autoSkillTimeoutMs,
+      },
+      dailyReset: {
+        enabled: Boolean(dailyResetTime),
+        time: dailyResetTime ? dailyResetTime.formatted : null,
+        hour: dailyResetTime ? dailyResetTime.hour : null,
+        minute: dailyResetTime ? dailyResetTime.minute : null,
+        timeZone: dailyResetTz,
+        notify: dailyResetNotify,
       },
     },
   };

@@ -112,6 +112,9 @@ wanda-feishu qr --no-restart
 | `FEISHU_AUTO_SKILL_COOLDOWN_SEC` | `180` | 同一会话两次自动评估的冷却时间（秒） |
 | `FEISHU_AUTO_SKILL_MODEL` | `gemini-4-hydrogen-medium` | `auto-curator` 调用 `agy` 时使用的模型 |
 | `FEISHU_AUTO_SKILL_TIMEOUT_SEC` | `90` | 自动评估超时时间（秒） |
+| `FEISHU_DAILY_RESET_TIME` | 空（关闭） | 每日定时重置会话的 24 小时制时间（如 `05:00`），留空或填 `off` 关闭；跨过该钟点后的下一条空闲消息自动开启新会话 |
+| `FEISHU_DAILY_RESET_TZ` | `Asia/Shanghai` | 每日定时重置使用的 IANA 时区名称 |
+| `FEISHU_DAILY_RESET_NOTIFY` | `true` | 触发每日自动重置时是否发送轻量提示消息（`false` 为静默重置） |
 
 修改 `.env` 后需执行 `wanda-feishu restart` 生效；`/skills auto` 切换会持久化到 `state/auto-skill-prefs.json`，无需改 `.env`。
 
